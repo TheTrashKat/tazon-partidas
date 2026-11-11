@@ -28,7 +28,15 @@ import {
   });
   const auth = getAuth(app), db = getFirestore(app);
   const D = window.TPDDraw, T = window.TPD;
-  const PLANTILLA = { post: byId('partida_post'), historia: byId('partida_historia') };
+  // Familias de plantilla del kit: clásica (la de siempre), ficha, boleto y afiche
+  const FAMILIAS = {
+    clasica: ['partida_post', 'partida_historia'],
+    ficha: ['partida_ficha_post', 'partida_ficha_historia'],
+    boleto: ['partida_boleto_post', 'partida_boleto_historia'],
+    afiche: ['partida_afiche_post', 'partida_afiche_historia'],
+  };
+  const plantillasDe = (fam) => { const [p, h] = FAMILIAS[fam] || FAMILIAS.clasica; return { post: byId(p), historia: byId(h) }; };
+  const PLANTILLA = plantillasDe('clasica');
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
   function byId(id) { return (window.TPDTemplates || []).find((t) => t.id === id); }
@@ -89,7 +97,7 @@ import {
 
   /* ------------------------------------------------------------ formulario */
   const form = $('#form');
-  const campos = ['titulo', 'juego', 'descripcion', 'fecha', 'cupos', 'inicio', 'fin', 'lugar', 'nivel', 'narra', 'reserva', 'cta', 'sello', 'enfoque', 'receta', 'invertir'];
+  const campos = ['titulo', 'juego', 'descripcion', 'fecha', 'cupos', 'inicio', 'fin', 'lugar', 'nivel', 'narra', 'reserva', 'cta', 'sello', 'enfoque', 'receta', 'invertir', 'familia', 'tipo'];
   let foto = '';          // data URL reducida (la foto original no se sube: solo se usa para dibujar)
   let editando = null;    // { id, sha } cuando se edita una partida existente
   let textoManual = false;
@@ -130,7 +138,7 @@ import {
   function valores(p) {
     const f = p.fecha ? fechaLocal(p.fecha) : null;
     return {
-      foto, enfoque: p.enfoque, receta: p.receta, invertir: p.invertir,
+      foto, enfoque: p.enfoque, receta: p.receta, invertir: p.invertir, familia: p.familia || 'clasica', tipo: p.tipo || 'rol', direccion: p.lugar,
       juego: p.juego, titulo: p.titulo || 'NOMBRE DE LA PARTIDA.',
       dia: f ? String(f.getDate()) : '', mes: f ? MESES[f.getMonth()].slice(0, 3).toUpperCase() : '',
       fecha: p.fecha ? fechaLarga(p.fecha) : '', hora: rangoHora(p.inicio, p.fin), lugar: p.lugar,
@@ -179,8 +187,8 @@ import {
     pendienteDibujo = requestAnimationFrame(() => {
       const p = leer(), v = valores(p);
       marcarMuestra();
-      $('#prev-post').innerHTML = svg(PLANTILLA.post, v);
-      $('#prev-historia').innerHTML = svg(PLANTILLA.historia, v);
+      $('#prev-post').innerHTML = svg(plantillasDe(v.familia).post, v);
+      $('#prev-historia').innerHTML = svg(plantillasDe(v.familia).historia, v);
       if (!textoManual) $('#f-texto').value = textoRedes(p);
       guardado.set('borrador', { ...p, foto, editando, mesaId, texto: $('#f-texto').value, textoManual });
     });
@@ -226,7 +234,8 @@ import {
   }
   async function piezas() {
     const v = valores(leer());
-    return { post: await jpeg(PLANTILLA.post, v), historia: await jpeg(PLANTILLA.historia, v) };
+    const P = plantillasDe(v.familia);
+    return { post: await jpeg(P.post, v), historia: await jpeg(P.historia, v) };
   }
   const idPartida = (p) => `${p.fecha}-${slug(p.titulo)}`;
   $('#b-descargar').addEventListener('click', async () => {
