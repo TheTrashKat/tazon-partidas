@@ -352,7 +352,8 @@ import {
     try {
       // Sin cuenta de administración solo se pueden leer los aprobados
       const q = perfil?.esAdmin ? collection(db, 'anuncios') : query(collection(db, 'anuncios'), where('estado', '==', 'aprobada'));
-      todas = (await getDocs(q)).docs.map((d) => ({ ...d.data(), id: d.id }));
+      // los anuncios «pc-…» los agenda la cola de Publicaciones del PC (no tienen fecha de evento): se ven allá
+      todas = (await getDocs(q)).docs.map((d) => ({ ...d.data(), id: d.id })).filter((p) => p.origen !== 'pc' && p.fecha);
       todas.sort((a, b) => (a.fecha + a.inicio).localeCompare(b.fecha + b.inicio));
       contarPendientes();
       estado(perfil?.esAdmin ? '' : 'Entra con tu cuenta de administración en «Ajustes» para ver los pendientes.', '#estado-rev');
