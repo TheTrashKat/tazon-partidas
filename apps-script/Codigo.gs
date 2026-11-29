@@ -18,11 +18,14 @@
  *    del podcast, CARPETA_PODCAST_ID; la deja el Estudio TikTok en drive_video.json) sale como Reel en Facebook e Instagram
  *    y con sendVideo en Telegram. Tope de 30 Reels por API en 24 h en la Página de Facebook (contador propio);
  *    Instagram se mira con content_publishing_limit (100 publicaciones por API en 24 h).
+ *  - ENCUESTAS DE TELEGRAM: acciones encuesta_crear / encuesta_cerrar / encuesta_estado (clave CLAVE_COLA): sendPoll a
+ *    TELEGRAM_CHATS y stopPoll al cerrar (devuelve los votos). Se guardan en Firestore «encuestas/<id>»; revisar() cierra
+ *    las que tienen «cierra» vencido. Las pide marca/tools/encuestas.py.
  *
  * Quién puede llamar:
  *  - personas con sesión en la plataforma: se verifica el token de Firebase y el perfil en Firestore
  *    (GMs suben portadas; solo admins suben piezas, publican y usan las acciones cola_*);
- *  - el PC (trabajador de la cola): con la clave CLAVE_COLA de Propiedades del script, solo acciones cola_*.
+ *  - el PC (trabajador de la cola): con la clave CLAVE_COLA de Propiedades del script, solo acciones cola_* y encuesta_*.
  *
  * Errores visibles: cada red guarda en «publicado.<red>»: ok, id, fecha, intentos, error, agotado, proximo_intento.
  * Máximo 3 intentos (10 y 30 minutos entre ellos); un error de token o permisos se marca agotado de una vez.
@@ -63,7 +66,7 @@ const TIEMPO_MAX_MS = 4.5 * 60 * 1000;   // Apps Script corta a los 6 min: no em
 const ZONA = 'America/Bogota';           // Colombia no tiene horario de verano: siempre UTC-5
 const DESFASE = '-05:00';
 const REDES_COLA = ['facebook', 'instagram', 'telegram'];
-const VERSION = 'rutas-reels-2026-11';
+const VERSION = 'encuestas-2026-11';
 const prop = (k, d = '') => PropertiesService.getScriptProperties().getProperty(k) || d;
 /** La hora actual (en las pruebas se reemplaza para simular el paso del tiempo). */
 function ahora() { return new Date(); }
@@ -73,6 +76,7 @@ function doPost(e) {
   try {
     const cuerpo = JSON.parse(e.postData.contents);
     if (String(cuerpo.accion || '').indexOf('cola_') === 0) return json(atenderCola(cuerpo));
+    if (String(cuerpo.accion || '').indexOf('encuesta_') === 0) return json(atenderEncuesta(cuerpo));
     const persona = verificar(cuerpo.idToken);
     if (cuerpo.accion === 'subir') return json(subir(persona, cuerpo));
     if (cuerpo.accion === 'publicar') {
@@ -747,12 +751,12 @@ function publicarAnuncio(anuncioId, opciones) {
 }
 
 /** Anuncios con ese estado (Firestore runQuery): [{ id, a }]. */
-function consultarAnuncios(estado) {
+function consultarAnuncios(estado, coleccion = 'anuncios') {
   const r = UrlFetchApp.fetch(`${FIRESTORE}:runQuery`, {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}`, 'x-goog-user-project': PROYECTO },
     payload: JSON.stringify({ structuredQuery: {
-      from: [{ collectionId: 'anuncios' }],
+      from: [{ collectionId: coleccion }],
       where: { fieldFilter: { field: { fieldPath: 'estado' }, op: 'EQUAL', value: { stringValue: estado } } },
     } }),
   });
@@ -776,6 +780,7 @@ function revisar() {
     if (restante <= 0) return;
     try { publicarAnuncio(id, { limiteMs: restante }); hechos.push(id); } catch (e) { console.error(id, e); }
   });
+  try { cerrarEncuestasVencidas(momento); } catch (e) { console.error('encuestas', e); }
   return hechos;
 }
 
@@ -982,6 +987,174 @@ function probarMeta() {
     } catch (e) { out.instagram = { ok: false, error: String(e.message || e) }; }
   }
   return out;
+}
+
+/* ------------------------------------------------------------------ encuestas de Telegram (acciones encuesta_*) */
+// Las pide el PC (marca/tools/encuestas.py) con la clave CLAVE_COLA, o una cuenta de administración.
+// Documento Firestore «encuestas/<id>»: pregunta, opciones, anonima, cierra, estado (abierta | cerrada), creada,
+// chats: { <chat>: { ok, message_id, en_curso, error, votos, total, cerrada } }, votos (suma por opción), total.
+// Telegram no deja leer los votos de una encuesta abierta sin recibir los updates del bot (getUpdates o webhook,
+// que ya usa el puente): por eso los votos llegan al cerrarla (stopPoll los devuelve). «cierra» lo cumple revisar().
+const TG_PREGUNTA_MAX = 300, TG_OPCION_MAX = 100, TG_OPCIONES_MIN = 2, TG_OPCIONES_MAX = 10;
+const tgUrl = (metodo) => `https://api.telegram.org/bot${prop('TELEGRAM_BOT_TOKEN')}/${metodo}`;
+
+function chatsTelegram() {
+  const chats = prop('TELEGRAM_CHATS').split(',').map((c) => c.trim()).filter(String);
+  if (!prop('TELEGRAM_BOT_TOKEN') || !chats.length) {
+    throw new Error('Telegram no está configurado en el script: faltan TELEGRAM_BOT_TOKEN y/o TELEGRAM_CHATS en Propiedades del script.');
+  }
+  return chats;
+}
+
+/** Revisa los límites de Telegram: pregunta 1–300 caracteres, 2–10 opciones de 1–100 caracteres, sin repetir. */
+function validarEncuesta(cuerpo) {
+  const pregunta = String(cuerpo.pregunta || '').trim();
+  if (!pregunta) throw new Error('Falta la pregunta de la encuesta.');
+  if (pregunta.length > TG_PREGUNTA_MAX) throw new Error(`La pregunta tiene ${pregunta.length} caracteres; Telegram acepta hasta ${TG_PREGUNTA_MAX}.`);
+  const opciones = (Array.isArray(cuerpo.opciones) ? cuerpo.opciones : []).map((o) => String(o || '').trim()).filter(String);
+  if (opciones.length < TG_OPCIONES_MIN || opciones.length > TG_OPCIONES_MAX) {
+    throw new Error(`Telegram pide entre ${TG_OPCIONES_MIN} y ${TG_OPCIONES_MAX} opciones (llegaron ${opciones.length}).`);
+  }
+  opciones.forEach((o, i) => { if (o.length > TG_OPCION_MAX) throw new Error(`La opción ${i + 1} tiene ${o.length} caracteres; Telegram acepta hasta ${TG_OPCION_MAX}.`); });
+  if (opciones.some((o, i) => opciones.indexOf(o) !== i)) throw new Error('Hay opciones repetidas.');
+  let cierra = '';
+  if (cuerpo.cierra) {
+    const f = aFecha(cuerpo.cierra);
+    if (!f) throw new Error('«cierra» no es una fecha válida (usa AAAA-MM-DDTHH:MM, hora de Bogotá).');
+    cierra = isoBogota(f);
+  }
+  return { pregunta, opciones, anonima: cuerpo.anonima !== false, cierra };
+}
+
+/** Escribe solo los campos de primer nivel indicados de «encuestas/<id>» (lo crea si no existe). */
+function guardarEncuesta(id, campos) {
+  const mascara = Object.keys(campos).map((k) => 'updateMask.fieldPaths=' + encodeURIComponent(k)).join('&');
+  const fields = {}; Object.keys(campos).forEach((k) => { fields[k] = aValor(campos[k]); });
+  fs(`encuestas/${id}?${mascara}`, { method: 'patch', payload: JSON.stringify({ fields }) });
+}
+
+function sumarVotos(n, chats) {
+  const votos = Array(n).fill(0);
+  Object.keys(chats || {}).forEach((k) => (chats[k].votos || []).forEach((x, i) => { if (i < n) votos[i] += Number(x) || 0; }));
+  return votos;
+}
+
+function resumenEncuesta(id, e) {
+  const chats = {};
+  Object.keys(e.chats || {}).forEach((k) => {
+    const c = e.chats[k] || {};
+    chats[k] = { ok: !!c.ok, message_id: c.message_id || null, cerrada: c.cerrada || '', votos: c.votos || null, error: c.error || '' };
+  });
+  return { id, pregunta: e.pregunta, opciones: e.opciones || [], anonima: e.anonima !== false, estado: e.estado || 'abierta', cierra: e.cierra || '',
+    creada: e.creada || '', cerrada_en: e.cerrada_en || '', votos: e.votos || sumarVotos((e.opciones || []).length, e.chats), total: e.total || 0, chats };
+}
+
+/** sendPoll a cada chat de TELEGRAM_CHATS. Nunca manda dos veces al mismo chat (repetir la acción solo completa los que fallaron). */
+function crearEncuestaTelegram(id, cuerpo) {
+  const datos = validarEncuesta(cuerpo);
+  const chats = chatsTelegram();
+  const previa = leerDoc(`encuestas/${id}`);
+  const chatsPrevios = (previa && previa.chats) || {};
+  if (previa && previa.estado === 'cerrada') throw new Error('Esa encuesta ya se cerró; crea otra con un id nuevo.');
+  const yaSalio = Object.keys(chatsPrevios).some((k) => chatsPrevios[k].message_id || chatsPrevios[k].en_curso);
+  if (previa && yaSalio && (previa.pregunta !== datos.pregunta || JSON.stringify(previa.opciones) !== JSON.stringify(datos.opciones))) {
+    throw new Error('Esa encuesta ya salió en Telegram con otra pregunta u opciones; usa un id nuevo.');
+  }
+  const porChat = Object.assign({}, chatsPrevios);
+  guardarEncuesta(id, Object.assign({}, datos, { estado: 'abierta', creada: (previa && previa.creada) || isoBogota(ahora()), chats: porChat }));
+  chats.forEach((chat) => {
+    const c = porChat[chat] || {};
+    if (c.message_id) return;
+    if (c.en_curso) {   // se cortó entre el envío y la respuesta: no se repite, una persona mira el chat
+      porChat[chat] = Object.assign({}, c, { ok: false, error: 'desconocido: el envío se cortó; mira el chat antes de repetir (borra la encuesta de la nube para reenviar).' });
+      return;
+    }
+    porChat[chat] = { en_curso: isoBogota(ahora()) };
+    guardarEncuesta(id, { chats: porChat });
+    try {
+      const r = pedir(tgUrl('sendPoll'), {
+        method: 'post', contentType: 'application/json',
+        payload: JSON.stringify({ chat_id: chat, question: datos.pregunta, options: datos.opciones.map((t) => ({ text: t })), is_anonymous: datos.anonima }),
+      });
+      porChat[chat] = { ok: true, message_id: r.result.message_id, poll_id: (r.result.poll && r.result.poll.id) || '', fecha: isoBogota(ahora()) };
+    } catch (err) {
+      porChat[chat] = { ok: false, error: String(err.message || err).slice(0, 300), fecha: isoBogota(ahora()) };
+    }
+    guardarEncuesta(id, { chats: porChat });
+  });
+  const e = leerDoc(`encuestas/${id}`);
+  if (!chats.some((chat) => porChat[chat].ok)) {
+    throw new Error('Telegram no aceptó la encuesta: ' + chats.map((chat) => `${chat}: ${porChat[chat].error}`).join(' · '));
+  }
+  return resumenEncuesta(id, e);
+}
+
+/** stopPoll en cada chat donde salió: guarda los votos por chat y la suma por opción. */
+function cerrarEncuestaTelegram(id, e) {
+  const porChat = Object.assign({}, e.chats || {});
+  Object.keys(porChat).forEach((chat) => {
+    const c = Object.assign({}, porChat[chat]);
+    if (!c.message_id || c.cerrada) return;
+    try {
+      const r = pedir(tgUrl('stopPoll'), { method: 'post', contentType: 'application/json', payload: JSON.stringify({ chat_id: chat, message_id: Number(c.message_id) }) });
+      c.votos = (r.result.options || []).map((o) => Number(o.voter_count) || 0);
+      c.total = Number(r.result.total_voter_count) || c.votos.reduce((a, b) => a + b, 0);
+      c.cerrada = isoBogota(ahora());
+      delete c.error;
+    } catch (err) {
+      const m = String(err.message || err);
+      if (/already (been )?closed/i.test(m)) {   // la cerraron a mano en Telegram: el bot ya no puede leer los votos
+        c.cerrada = isoBogota(ahora());
+        c.error = 'La encuesta ya estaba cerrada en Telegram; anota esos votos a mano en el PC.';
+      } else c.error = m.slice(0, 300);
+    }
+    porChat[chat] = c;
+  });
+  const votos = sumarVotos((e.opciones || []).length, porChat);
+  const todas = Object.keys(porChat).every((k) => !porChat[k].message_id || porChat[k].cerrada);
+  const campos = { chats: porChat, votos, total: votos.reduce((a, b) => a + b, 0), estado: todas ? 'cerrada' : 'abierta' };
+  if (todas) campos.cerrada_en = isoBogota(ahora());
+  guardarEncuesta(id, campos);
+  return resumenEncuesta(id, Object.assign({}, e, campos));
+}
+
+function atenderEncuesta(cuerpo) {
+  autorizarCola(cuerpo);
+  const id = String(cuerpo.id || '');
+  if (!ID_COLA.test(id)) throw new Error('Id de encuesta no válido.');
+  const accion = cuerpo.accion;
+  if (['encuesta_crear', 'encuesta_cerrar', 'encuesta_estado'].indexOf(accion) < 0) throw new Error('Acción de encuesta desconocida.');
+  if (accion === 'encuesta_estado') {
+    const e = leerDoc(`encuestas/${id}`);
+    if (!e) throw new Error('Esa encuesta no está en la nube.');
+    return { ok: true, configurado: redesConfiguradas().telegram, encuesta: resumenEncuesta(id, e) };
+  }
+  const lock = LockService.getScriptLock(); // el disparador también cierra encuestas: una cosa a la vez
+  lock.waitLock(30000);
+  try {
+    if (accion === 'encuesta_crear') return { ok: true, encuesta: crearEncuestaTelegram(id, cuerpo) };
+    const e = leerDoc(`encuestas/${id}`);
+    if (!e) throw new Error('Esa encuesta no está en la nube.');
+    if (e.estado === 'cerrada') return { ok: true, encuesta: resumenEncuesta(id, e) };
+    chatsTelegram();
+    return { ok: true, encuesta: cerrarEncuestaTelegram(id, e) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Desde revisar(): cierra las encuestas abiertas cuyo «cierra» ya pasó. */
+function cerrarEncuestasVencidas(momento) {
+  if (!redesConfiguradas().telegram) return [];
+  const hechas = [];
+  consultarAnuncios('abierta', 'encuestas').forEach(({ id, a }) => {
+    const f = aFecha(a.cierra);
+    if (!f || f.getTime() > momento.getTime()) return;
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try { cerrarEncuestaTelegram(id, a); hechas.push(id); } catch (e) { console.error('encuesta ' + id, e); } finally { lock.releaseLock(); }
+  });
+  return hechas;
 }
 
 /* ------------------------------------------------------------------ funciones para ejecutar a mano en el editor */

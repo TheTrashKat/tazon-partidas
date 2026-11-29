@@ -152,6 +152,27 @@ Se llaman con `POST` a la URL `/exec`, con cuerpo JSON y `Content-Type: text/pla
 | `cola_navegador_tomar` `{ anuncioId, forzar? }` | Marca `en_curso` para que otro PC no lo tome. Si está «cortado», exige `forzar: true` |
 | `cola_navegador_resultado` `{ anuncioId, ok, url?, id?, error? }` | Guarda el resultado. Con `ok: true` queda publicado (con `url`). Con error, se reintenta como la API: 10 y 30 min, hasta 3 intentos |
 
+## Encuestas de Telegram (`encuesta_*`)
+
+El PC (`marca/tools/encuestas.py`, página Encuestas de Publicaciones) crea y cierra la encuesta de Telegram con la misma `CLAVE_COLA`. El resto de redes se anota a mano en el PC.
+
+| Acción | Cuerpo | Qué hace |
+|---|---|---|
+| `encuesta_crear` | `{id, pregunta, opciones, anonima: true, cierra?}` | `sendPoll` a cada chat de `TELEGRAM_CHATS` y guarda el `message_id` por chat en Firestore `encuestas/<id>`. |
+| `encuesta_cerrar` | `{id}` | `stopPoll` en cada chat. Devuelve los votos por opción de cada chat y la suma (`votos`, `total`). |
+| `encuesta_estado` | `{id}` | Lee lo guardado: estado, chats y votos si ya se cerró. |
+
+- Límites de Telegram, revisados antes de llamar: pregunta de 1 a 300 caracteres y de 2 a 10 opciones, cada una de 1 a 100 caracteres y sin repetir. `cierra` es una fecha y hora de Bogotá (`AAAA-MM-DDTHH:MM`).
+- Si faltan `TELEGRAM_BOT_TOKEN` o `TELEGRAM_CHATS`, la acción responde con el error «Telegram no está configurado…».
+- Nunca se manda dos veces al mismo chat:
+  - si repites `encuesta_crear`, solo se reintentan los chats que fallaron;
+  - si el envío se cortó a mitad (`en_curso`), queda «desconocido» y una persona tiene que mirar el chat;
+  - si la pregunta u opciones cambian después de salir, hay que usar otro id.
+- Los votos llegan al cerrar. Para leer una encuesta abierta harían falta los updates del bot (`getUpdates` o webhook), y esos los usa el puente.
+- `revisar()` (cada 5 min) cierra solo las encuestas abiertas cuyo `cierra` ya pasó. Telegram solo programa el cierre hasta 10 min adelante (`close_date`), por eso lo hace el script.
+- Si alguien cierra la encuesta a mano en Telegram, el bot ya no puede leer los votos: ese chat queda con el aviso de anotarlos a mano.
+- Los canales solo aceptan encuestas anónimas (`anonima: true`, el valor por defecto).
+
 ## Permisos de Meta
 
 Para el token de la Página (ver README principal):
@@ -174,7 +195,7 @@ Si agregas permisos, genera de nuevo el token de la Página y cámbialo en `META
 - El script atiende a cualquiera, pero lo primero que hace es verificar el token de sesión de Firebase y leer el perfil en Firestore:
   - los GMs y administradores pueden subir portadas;
   - solo administración puede subir piezas y publicar.
-- El PC usa `CLAVE_COLA` en lugar de una sesión. Esa clave solo sirve para las acciones `cola_*`.
+- El PC usa `CLAVE_COLA` en lugar de una sesión. Esa clave solo sirve para las acciones `cola_*` y `encuesta_*`.
 - `?imagen=<id>` solo entrega imágenes que estén dentro de la carpeta de Tazón para Dos.
 - Cuando un anuncio se edita y su pieza se reemplaza:
   - si algún anuncio que ya salió en alguna red (`publicado.*` ok) usa la pieza vieja, esta se mueve a `Anteriores/` y sigue compartida;
@@ -189,3 +210,4 @@ Si agregas permisos, genera de nuevo el token de la Página y cámbialo en `META
 - el cupo de Instagram (`content_publishing_limit`) y el sondeo del contenedor;
 - conversión a JPEG para Instagram y la URL de respaldo;
 - que no se borren piezas que usa un anuncio publicado.
+- encuestas de Telegram: `sendPoll` por chat sin repetir, límites, `stopPoll` con suma de votos y cierre automático por `cierra`.

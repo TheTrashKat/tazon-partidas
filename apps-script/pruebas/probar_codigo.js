@@ -26,6 +26,7 @@ function crearMundo(propiedades) {
     fallos: {},               // red -> [mensajes de error para las próximas llamadas]
     reloj: Date.parse('2026-11-14T15:00:00Z'), // 10:00 en Bogotá
     sigId: 1,
+    votosTg: {},              // chat -> votos por opción que devolverá stopPoll
   };
   const respuesta = (codigo, cuerpo) => ({ getResponseCode: () => codigo, getContentText: () => (typeof cuerpo === 'string' ? cuerpo : JSON.stringify(cuerpo)) });
 
@@ -93,6 +94,11 @@ function crearMundo(propiedades) {
           : tok === 'token-gm' ? respuesta(200, { users: [{ localId: 'gm1' }] }) : respuesta(400, { error: { message: 'INVALID' } });
       }
       if (url.includes('api.telegram.org') || url.includes('facebook.com')) m.envios.push([url, op]);
+      if (url.includes('api.telegram.org/bot') && /sendPoll$/.test(url)) { const n = m.sigId++; return red('telegram_encuesta', { ok: true, result: { message_id: 900 + n, poll: { id: 'poll' + n } } }); }
+      if (url.includes('api.telegram.org/bot') && /stopPoll$/.test(url)) {
+        const v = m.votosTg[JSON.parse(op.payload).chat_id] || [];
+        return red('telegram_cerrar', { ok: true, result: { id: 'poll', is_closed: true, options: v.map((n, i) => ({ text: 'o' + i, voter_count: n })), total_voter_count: v.reduce((a, b) => a + b, 0) } });
+      }
       if (url.includes('api.telegram.org/bot') && /sendVideo$/.test(url)) return red('telegram_video', { ok: true, result: { message_id: 78 } });
       if (url.includes('api.telegram.org')) return red('telegram', { ok: true, result: { message_id: 77 } });
       if (url.startsWith('https://rupload.facebook.com/ig-api-upload/')) return red('instagram_subida', { success: true });
@@ -745,6 +751,115 @@ prueba('Instagram Reel: si no descarga el MP4 de Drive, usa upload_type=resumabl
   m2.ctx.revisar();
   assert.strictEqual(m2.doc('anuncios/i').publicado.instagram.ok, true);
   assert.strictEqual(m2.envios.filter(([u]) => u.includes('ig-api-upload'))[1][1].headers.file_size, String(2e6));
+});
+
+/* ---------------------------------------------------------------- encuestas de Telegram (encuesta_*) */
+const DOS_CHATS = Object.assign({}, TODAS, { TELEGRAM_CHATS: '@canal, -100200' });
+const encuesta = (extra) => Object.assign({ accion: 'encuesta_crear', clave: CLAVE, id: 'enc-1', pregunta: '¿Qué género jugamos?', opciones: ['Fantasía', 'Terror', 'Ciencia ficción'] }, extra);
+const pollsEnviados = (m) => m.envios.filter(([u]) => /sendPoll$/.test(u)).map(([, o]) => JSON.parse(o.payload));
+
+prueba('encuesta_crear: sendPoll anónimo a cada chat, guarda message_id por chat y no repite al llamar otra vez', () => {
+  const m = crearMundo(DOS_CHATS);
+  const r = m.post(encuesta());
+  assert.ok(r.ok, JSON.stringify(r));
+  const env = pollsEnviados(m);
+  assert.deepStrictEqual(env.map((p) => p.chat_id), ['@canal', '-100200']);
+  assert.deepStrictEqual(env[0].options, [{ text: 'Fantasía' }, { text: 'Terror' }, { text: 'Ciencia ficción' }]);
+  assert.strictEqual(env[0].is_anonymous, true); assert.strictEqual(env[0].question, '¿Qué género jugamos?');
+  const d = m.doc('encuestas/enc-1');
+  assert.strictEqual(d.estado, 'abierta'); assert.ok(d.chats['@canal'].message_id > 0); assert.ok(d.chats['-100200'].message_id > 0);
+  assert.strictEqual(r.encuesta.chats['@canal'].ok, true);
+  assert.ok(m.post(encuesta()).ok);
+  assert.strictEqual(pollsEnviados(m).length, 2, 'repetir encuesta_crear no manda otra encuesta');
+  assert.match(m.post(encuesta({ pregunta: 'Otra pregunta' })).error, /otra pregunta u opciones/);
+});
+
+prueba('encuesta_crear: si un chat falla queda el error y repetir completa solo ese chat', () => {
+  const m = crearMundo(DOS_CHATS);
+  m.fallos.telegram_encuesta = [{ texto: 'Bad Request: chat not found', codigo: 400 }];
+  const r = m.post(encuesta());
+  assert.ok(r.ok);
+  assert.match(r.encuesta.chats['@canal'].error, /chat not found/); assert.strictEqual(r.encuesta.chats['-100200'].ok, true);
+  m.post(encuesta());
+  assert.strictEqual(pollsEnviados(m).length, 3);
+  assert.strictEqual(pollsEnviados(m)[2].chat_id, '@canal');
+  const todo = crearMundo(TODAS);
+  todo.fallos.telegram_encuesta = [{ texto: 'Forbidden: bot is not a member', codigo: 403 }];
+  assert.match(todo.post(encuesta()).error, /Telegram no aceptó la encuesta.*not a member/);
+});
+
+prueba('encuesta_crear: envío cortado («en_curso») no se repite: queda «desconocido»', () => {
+  const m = crearMundo(TODAS);
+  m.poner('encuestas/enc-1', { pregunta: '¿Qué género jugamos?', opciones: ['Fantasía', 'Terror', 'Ciencia ficción'], estado: 'abierta', chats: { '@canal': { en_curso: '2026-11-14T09:00:00-05:00' } } });
+  assert.match(m.post(encuesta()).error, /desconocido/);
+  assert.strictEqual(pollsEnviados(m).length, 0);
+});
+
+prueba('encuesta_*: límites de Telegram, sin Telegram configurado, clave mala e id raro dan errores claros sin llamar a Telegram', () => {
+  const m = crearMundo(TODAS);
+  assert.match(m.post(encuesta({ pregunta: 'x'.repeat(301) })).error, /301 caracteres.*300/);
+  assert.match(m.post(encuesta({ pregunta: '  ' })).error, /Falta la pregunta/);
+  assert.match(m.post(encuesta({ opciones: ['Solo una'] })).error, /entre 2 y 10/);
+  assert.match(m.post(encuesta({ opciones: Array.from({ length: 11 }, (_, i) => 'op' + i) })).error, /entre 2 y 10/);
+  assert.match(m.post(encuesta({ opciones: ['a', 'b'.repeat(101)] })).error, /opción 2 tiene 101/);
+  assert.match(m.post(encuesta({ opciones: ['a', 'a'] })).error, /repetidas/);
+  assert.match(m.post(encuesta({ cierra: 'mañana' })).error, /cierra/);
+  assert.match(m.post(encuesta({ clave: 'x'.repeat(32) })).error, /incorrecta/);
+  assert.match(m.post(encuesta({ id: '../usuarios/x' })).error, /no válido/);
+  assert.match(m.post(encuesta({ accion: 'encuesta_borrar' })).error, /desconocida/);
+  assert.match(m.post({ accion: 'encuesta_crear', idToken: 'token-gm', id: 'x' }).error, /administración/);
+  const sin = crearMundo({ CLAVE_COLA: CLAVE, META_PAGE_TOKEN: 'x', FB_PAGE_ID: '1' });
+  assert.match(sin.post(encuesta()).error, /Telegram no está configurado.*TELEGRAM_BOT_TOKEN/);
+  assert.strictEqual(m.envios.length + sin.envios.length, 0);
+  assert.strictEqual(m.doc('encuestas/enc-1'), null, 'no se guarda nada si la encuesta no es válida');
+});
+
+prueba('encuesta_cerrar: stopPoll en cada chat, suma votos por opción; cerrar otra vez no llama; encuesta_estado los devuelve', () => {
+  const m = crearMundo(DOS_CHATS);
+  m.post(encuesta({ cierra: '2026-11-20T18:00' }));
+  assert.strictEqual(m.doc('encuestas/enc-1').cierra, '2026-11-20T18:00:00-05:00');
+  const est = m.post({ accion: 'encuesta_estado', clave: CLAVE, id: 'enc-1' });
+  assert.ok(est.ok); assert.strictEqual(est.encuesta.estado, 'abierta'); assert.strictEqual(est.configurado, true);
+  m.votosTg = { '@canal': [5, 2, 1], '-100200': [1, 0, 3] };
+  const r = m.post({ accion: 'encuesta_cerrar', clave: CLAVE, id: 'enc-1' });
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.deepStrictEqual(r.encuesta.votos, [6, 2, 4]); assert.strictEqual(r.encuesta.total, 12); assert.strictEqual(r.encuesta.estado, 'cerrada');
+  assert.deepStrictEqual(r.encuesta.chats['@canal'].votos, [5, 2, 1]);
+  const paradas = m.envios.filter(([u]) => /stopPoll$/.test(u)).map(([, o]) => JSON.parse(o.payload));
+  assert.deepStrictEqual(paradas.map((p) => p.chat_id), ['@canal', '-100200']); assert.strictEqual(typeof paradas[0].message_id, 'number');
+  assert.ok(m.post({ accion: 'encuesta_cerrar', clave: CLAVE, id: 'enc-1' }).ok);
+  assert.strictEqual(m.cuenta('telegram_cerrar'), 2, 'cerrar dos veces no repite stopPoll');
+  assert.deepStrictEqual(m.post({ accion: 'encuesta_estado', clave: CLAVE, id: 'enc-1' }).encuesta.votos, [6, 2, 4]);
+  assert.match(m.post(encuesta()).error, /ya se cerró/);
+  assert.match(m.post({ accion: 'encuesta_estado', clave: CLAVE, id: 'no-existe' }).error, /no está en la nube/);
+});
+
+prueba('encuesta_cerrar: si un chat falla sigue abierta y reintentar cierra solo ese; «already closed» pide anotar a mano', () => {
+  const m = crearMundo(DOS_CHATS);
+  m.post(encuesta());
+  m.votosTg = { '@canal': [1, 1, 0], '-100200': [0, 2, 0] };
+  m.fallos.telegram_cerrar = [{ texto: 'Bad Request: poll has already been closed', codigo: 400 }, { texto: 'Too Many Requests', codigo: 429 }];
+  const r = m.post({ accion: 'encuesta_cerrar', clave: CLAVE, id: 'enc-1' }).encuesta;
+  assert.match(r.chats['@canal'].error, /a mano/); assert.ok(r.chats['@canal'].cerrada);
+  assert.match(r.chats['-100200'].error, /Too Many/); assert.strictEqual(r.estado, 'abierta');
+  const r2 = m.post({ accion: 'encuesta_cerrar', clave: CLAVE, id: 'enc-1' }).encuesta;
+  assert.strictEqual(r2.estado, 'cerrada'); assert.deepStrictEqual(r2.votos, [0, 2, 0]);
+  assert.strictEqual(m.cuenta('telegram_cerrar'), 3);
+});
+
+prueba('revisar() cierra las encuestas con «cierra» vencido y deja las demás abiertas', () => {
+  const m = crearMundo(TODAS);
+  m.post(encuesta({ id: 'ya', cierra: '2026-11-14T10:30' }));
+  m.post(encuesta({ id: 'luego', cierra: '2026-11-15T10:00' }));
+  m.post(encuesta({ id: 'sin-fecha' }));
+  m.votosTg = { '@canal': [3, 1, 0] };
+  m.ctx.revisar();
+  assert.strictEqual(m.doc('encuestas/ya').estado, 'abierta', 'aún no son las 10:30');
+  m.adelantar(45);
+  m.ctx.revisar();
+  assert.strictEqual(m.doc('encuestas/ya').estado, 'cerrada'); assert.deepStrictEqual(m.doc('encuestas/ya').votos, [3, 1, 0]);
+  assert.strictEqual(m.doc('encuestas/luego').estado, 'abierta'); assert.strictEqual(m.doc('encuestas/sin-fecha').estado, 'abierta');
+  assert.strictEqual(m.cuenta('telegram_cerrar'), 1);
 });
 
 console.log(`\n${ok} pruebas bien, ${fallas} con fallas`);
