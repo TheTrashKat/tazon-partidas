@@ -18,6 +18,11 @@ function crearMundo(propiedades) {
     docs: {},                 // ruta -> fields (formato Firestore)
     archivos: {},             // id -> {nombre, papelera}
     llamadas: [],             // [red, url]
+    envios: [],               // [url, opciones] de cada llamada a Meta / Telegram (para revisar qué se mandó)
+    estadoFb: { video_status: 'ready', publishing_phase: { publish_status: 'published' } }, // GET /{video}?fields=status
+    estadosIg: [],            // status_code que irá devolviendo el contenedor de Instagram (después: FINISHED)
+    cuotaIg: 0,               // quota_usage de content_publishing_limit
+    carpetasFaltan: [],       // nombres de carpeta que «no existen» en Drive
     fallos: {},               // red -> [mensajes de error para las próximas llamadas]
     reloj: Date.parse('2026-11-14T15:00:00Z'), // 10:00 en Bogotá
     sigId: 1,
@@ -87,14 +92,26 @@ function crearMundo(propiedades) {
         return tok === 'token-admin' ? respuesta(200, { users: [{ localId: 'admin1' }] })
           : tok === 'token-gm' ? respuesta(200, { users: [{ localId: 'gm1' }] }) : respuesta(400, { error: { message: 'INVALID' } });
       }
+      if (url.includes('api.telegram.org') || url.includes('facebook.com')) m.envios.push([url, op]);
+      if (url.includes('api.telegram.org/bot') && /sendVideo$/.test(url)) return red('telegram_video', { ok: true, result: { message_id: 78 } });
       if (url.includes('api.telegram.org')) return red('telegram', { ok: true, result: { message_id: 77 } });
+      if (url.startsWith('https://rupload.facebook.com/ig-api-upload/')) return red('instagram_subida', { success: true });
+      if (url.startsWith('https://rupload.facebook.com/')) return red('facebook_subida', { success: true });
       if (url.includes('graph.facebook.com')) {
+        if (/\/video_reels$/.test(url)) {
+          if (op.payload.upload_phase === 'start') return red('facebook_reel_inicio', { video_id: 'vr1', upload_url: 'https://rupload.facebook.com/video-upload/v25.0/vr1' });
+          return red('facebook_reel_fin', { success: true });
+        }
+        if (/\/vr1\?fields=status&/.test(url)) return respuesta(200, { status: m.estadoFb });
+        if (/\/content_publishing_limit\?/.test(url)) return respuesta(200, { data: [{ quota_usage: m.cuotaIg, config: { quota_total: 100, quota_duration: 86400 } }] });
         if (/\/photos$/.test(url)) return red('facebook', { id: 'foto1', post_id: 'pag_post1' });
         if (/\/media$/.test(url)) {
-          const historia = op.payload && op.payload.media_type === 'STORIES';
-          return red(historia ? 'instagram_historia' : 'instagram', { id: 'cont' + (m.sigId++) });
+          const tipo = op.payload && op.payload.media_type;
+          const id = 'cont' + (m.sigId++);
+          const extra = op.payload.upload_type === 'resumable' ? { uri: 'https://rupload.facebook.com/ig-api-upload/v25.0/' + id } : {};
+          return red(tipo === 'STORIES' ? 'instagram_historia' : tipo === 'REELS' ? 'instagram_reel' : 'instagram', Object.assign({ id }, extra));
         }
-        if (/status_code/.test(url)) return respuesta(200, { status_code: 'FINISHED' });
+        if (/status_code/.test(url)) return respuesta(200, { status_code: m.estadosIg.length ? m.estadosIg.shift() : 'FINISHED' });
         if (/media_publish$/.test(url)) return respuesta(200, { id: 'ig' + (m.sigId++) });
         if (/\/me\?/.test(url)) return respuesta(200, { id: m.props.FB_PAGE_ID, name: 'Tazón para Dos' });
       }
@@ -102,14 +119,24 @@ function crearMundo(propiedades) {
     },
   };
   const archivo = (id) => ({
-    getId: () => id, setSharing() {}, setDescription() {}, setTrashed(v) { m.archivos[id].papelera = v; },
-    getBlob: () => ({ getBytes: () => [1, 2, 3], getContentType: () => 'image/jpeg' }),
+    getId: () => id, setSharing() { m.archivos[id].compartido = true; }, setDescription() {}, setTrashed(v) { m.archivos[id].papelera = v; },
+    getSharingAccess: () => (m.archivos[id].compartido ? 1 : 'PRIVATE'),
+    getMimeType: () => m.archivos[id].mime || 'image/jpeg', getSize: () => m.archivos[id].tam || 3,
+    moveTo(carpeta) { m.archivos[id].movido = carpeta.nombre || 'raiz'; },
+    getBlob: () => ({
+      id, getBytes: () => [1, 2, 3], getContentType: () => m.archivos[id].mime || 'image/jpeg',
+      getAs(tipo) {
+        if (m.archivos[id].noConvierte) throw new Error('Conversión no soportada');
+        const b = { bytes: [9], mime: tipo, nombre: 'x', setName(n) { b.nombre = n; return b; } }; return b;
+      },
+    }),
     getParents: () => { let d = false; return { hasNext: () => !d, next: () => { d = true; return carpetaRaiz; } }; },
   });
   const carpetaRaiz = {
     getId: () => 'carpeta1', getUrl: () => 'https://drive/carpeta1',
-    getFoldersByName: () => ({ hasNext: () => true, next: () => carpetaRaiz }), createFolder: () => carpetaRaiz,
-    createFile(blob) { const id = 'arch' + (m.sigId++); m.archivos[id] = { nombre: blob.nombre, papelera: false }; return archivo(id); },
+    getFoldersByName: (n) => ({ hasNext: () => m.carpetasFaltan.indexOf(n) < 0, next: () => Object.assign(Object.create(carpetaRaiz), { nombre: n }) }), createFolder: () => carpetaRaiz,
+    createFile(blob) { const id = 'arch' + (m.sigId++); m.archivos[id] = { nombre: blob.nombre, papelera: false, mime: blob.mime }; return archivo(id); },
+    getFilesByName(n) { const ids = Object.keys(m.archivos).filter((k) => m.archivos[k].nombre === n); return { hasNext: () => ids.length > 0, next: () => archivo(ids.shift()) }; },
   };
   const contexto = {
     console: { log() {}, error() {} },
@@ -120,7 +147,8 @@ function crearMundo(propiedades) {
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput: (t) => ({ texto: t, setMimeType() { return this; } }) },
     DriveApp: {
       Access: { ANYONE_WITH_LINK: 1 }, Permission: { VIEW: 1 },
-      getFolderById: () => carpetaRaiz, getFoldersByName: () => ({ hasNext: () => true, next: () => carpetaRaiz }),
+      getFolderById: () => carpetaRaiz,
+      getFoldersByName: (n) => ({ hasNext: () => m.carpetasFaltan.indexOf(n) < 0, next: () => carpetaRaiz }),
       createFolder: () => carpetaRaiz,
       getFileById: (id) => { if (!m.archivos[id]) throw new Error('no existe'); return archivo(id); },
     },
@@ -345,6 +373,378 @@ prueba('crearClaveCola crea una clave larga una sola vez', () => {
   const m = crearMundo({});
   m.ctx.crearClaveCola(); const k = m.props.CLAVE_COLA;
   assert.ok(k.length >= 40); m.ctx.crearClaveCola(); assert.strictEqual(m.props.CLAVE_COLA, k);
+});
+
+/* ---------------------------------------------------------------- rutas de Facebook (api | navegador) */
+const CLAVE = TODAS.CLAVE_COLA;
+const anuncioMesa = (extra) => Object.assign({ estado: 'aprobada', fecha: '2026-11-21', inicio: '14:00', texto: 'Hola mesa', reserva: 'https://tpd.co/m/1',
+  imagenes: { post: { id: 'p', url: 'u1' }, historia: { id: 'h', url: 'u2' } }, publicado: {} }, extra || {});
+
+prueba('ruta navegador: el script NO publica en Facebook, lo delega; las demás redes salen por API', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {};
+  m.poner('anuncios/mesa-nav', anuncioMesa({ rutas: { facebook: 'navegador' } }));
+  const r = m.post({ accion: 'publicar', idToken: 'token-admin', anuncioId: 'mesa-nav' });
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.strictEqual(m.cuenta('facebook'), 0, 'no llama a Graph para Facebook');
+  assert.strictEqual(m.cuenta('instagram'), 1); assert.strictEqual(m.cuenta('telegram'), 1);
+  const f = m.doc('anuncios/mesa-nav').publicado.facebook;
+  assert.strictEqual(f.ok, false); assert.strictEqual(f.delegado, 'navegador'); assert.strictEqual(f.en_curso, false);
+  m.ctx.revisar(); m.ctx.revisar();
+  assert.strictEqual(m.cuenta('facebook'), 0, 'revisar tampoco');
+  assert.strictEqual(m.doc('anuncios/mesa-nav').publicado.facebook.delegado, 'navegador');
+});
+
+prueba('ruta navegador sin Meta configurado: no queda «sin_config» (no hace falta token)', () => {
+  const m = crearMundo({ CLAVE_COLA: CLAVE, TELEGRAM_BOT_TOKEN: 'bot', TELEGRAM_CHATS: '@canal' });
+  m.archivos.x = {};
+  m.poner('anuncios/pc-n', { estado: 'aprobada', redes: ['facebook', 'telegram'], rutas: { facebook: 'navegador' }, publicar_en: '2026-11-14T09:00',
+    imagenes: { post: { id: 'x', url: 'u' } }, publicado: {} });
+  m.ctx.revisar();
+  const a = m.doc('anuncios/pc-n');
+  assert.strictEqual(a.publicado.facebook.delegado, 'navegador'); assert.ok(!a.publicado.facebook.sin_config);
+  const est = m.post({ accion: 'cola_estado', clave: CLAVE, ids: ['n'] }).anuncios.n.redes;
+  assert.strictEqual(est.facebook.estado, 'navegador'); assert.strictEqual(est.facebook.ruta, 'navegador');
+});
+
+prueba('cola_navegador_*: el PC lista, toma (una sola vez) y reporta ok con URL', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {};
+  m.poner('anuncios/mesa-nav', anuncioMesa({ rutas: { facebook: 'navegador' } }));
+  m.poner('anuncios/mesa-api', anuncioMesa({}));
+  m.ctx.revisar();
+  let l = m.post({ accion: 'cola_navegador_pendientes', clave: CLAVE });
+  assert.ok(l.ok, JSON.stringify(l));
+  assert.deepStrictEqual(l.pendientes.map((x) => x.anuncioId), ['mesa-nav']);
+  assert.strictEqual(l.pendientes[0].enlace, 'https://tpd.co/m/1'); assert.strictEqual(l.pendientes[0].imagen, 'u1');
+  const t = m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: 'mesa-nav' });
+  assert.ok(t.ok, JSON.stringify(t));
+  assert.match(m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: 'mesa-nav' }).error, /tomado/);
+  assert.strictEqual(m.post({ accion: 'cola_navegador_pendientes', clave: CLAVE }).pendientes.length, 0, 'tomado: no se lista');
+  const r = m.post({ accion: 'cola_navegador_resultado', clave: CLAVE, anuncioId: 'mesa-nav', ok: true, url: 'https://facebook.com/p/1' });
+  assert.ok(r.ok, JSON.stringify(r));
+  const f = m.doc('anuncios/mesa-nav').publicado.facebook;
+  assert.strictEqual(f.ok, true); assert.strictEqual(f.url, 'https://facebook.com/p/1'); assert.strictEqual(f.delegado, 'navegador');
+  assert.match(m.post({ accion: 'cola_navegador_resultado', clave: CLAVE, anuncioId: 'mesa-nav', ok: true }).error, /Ya estaba/);
+  m.ctx.revisar(); assert.strictEqual(m.cuenta('facebook'), 1, 'solo la de mesa-api (por API)');
+});
+
+prueba('cola_navegador: error reintenta con espera; tomado sin respuesta queda «cortado» y pide forzar', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {};
+  m.poner('anuncios/mesa-nav', anuncioMesa({ rutas: { facebook: 'navegador' } }));
+  m.ctx.revisar();
+  m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: 'mesa-nav' });
+  m.post({ accion: 'cola_navegador_resultado', clave: CLAVE, anuncioId: 'mesa-nav', ok: false, error: 'Business Suite no cargó' });
+  let f = m.doc('anuncios/mesa-nav').publicado.facebook;
+  assert.strictEqual(f.intentos, 1); assert.strictEqual(f.delegado, 'navegador'); assert.match(f.error, /Business Suite/);
+  assert.strictEqual(m.post({ accion: 'cola_navegador_pendientes', clave: CLAVE }).pendientes.length, 0, 'espera 10 min');
+  m.adelantar(11);
+  assert.strictEqual(m.post({ accion: 'cola_navegador_pendientes', clave: CLAVE }).pendientes.length, 1);
+  m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: 'mesa-nav' });
+  m.adelantar(31);
+  const l = m.post({ accion: 'cola_navegador_pendientes', clave: CLAVE }).pendientes;
+  assert.strictEqual(l[0].estado, 'cortado');
+  assert.match(m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: 'mesa-nav' }).error, /forzar/);
+  assert.ok(m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: 'mesa-nav', forzar: true }).ok);
+  assert.strictEqual(m.cuenta('facebook'), 0);
+});
+
+prueba('cola_navegador: la clave del PC no toca anuncios sin Facebook delegado ni ids raros', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {};
+  m.poner('anuncios/mesa-api', anuncioMesa({}));
+  m.ctx.revisar();
+  assert.match(m.post({ accion: 'cola_navegador_resultado', clave: CLAVE, anuncioId: 'mesa-api', ok: true }).error, /no tiene Facebook delegado/);
+  assert.match(m.post({ accion: 'cola_navegador_tomar', clave: CLAVE, anuncioId: '../usuarios/x' }).error, /no válido/);
+  assert.match(m.post({ accion: 'cola_navegador_pendientes', clave: 'x'.repeat(32) }).error, /incorrecta/);
+  assert.strictEqual(m.doc('anuncios/mesa-api').publicado.facebook.ok, true);
+});
+
+prueba('cambiar de navegador a api: lo delegado sin tomar sale por API; de api a navegador se delega', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {};
+  m.poner('anuncios/mesa-nav', anuncioMesa({ rutas: { facebook: 'navegador' } }));
+  m.ctx.revisar();
+  m.poner('anuncios/mesa-nav', Object.assign(m.doc('anuncios/mesa-nav'), { rutas: { facebook: 'api' } }));
+  m.ctx.revisar();
+  assert.strictEqual(m.cuenta('facebook'), 1);
+  assert.strictEqual(m.doc('anuncios/mesa-nav').publicado.facebook.ok, true);
+  // de api (que falló y se agotó) a navegador: se delega de nuevo
+  m.fallos.facebook = [{ texto: 'x', codigo: 190 }];
+  m.poner('anuncios/mesa-b', anuncioMesa({}));
+  m.ctx.revisar();
+  assert.strictEqual(m.doc('anuncios/mesa-b').publicado.facebook.agotado, true);
+  m.poner('anuncios/mesa-b', Object.assign(m.doc('anuncios/mesa-b'), { rutas: { facebook: 'navegador' } }));
+  m.ctx.revisar();
+  const f = m.doc('anuncios/mesa-b').publicado.facebook;
+  assert.strictEqual(f.delegado, 'navegador'); assert.strictEqual(f.intentos, 0); assert.match(f.ultimo_error, /código 190/);
+});
+
+prueba('cola_encolar acepta rutas.facebook y rechaza rutas desconocidas', () => {
+  const m = crearMundo(TODAS);
+  const base = { accion: 'cola_encolar', clave: CLAVE, id: 'r1', texto: 't', redes: ['facebook'], publicar_en: '2026-11-14T10:00', imagen: IMG, publicar_ya: true };
+  const r = m.post(Object.assign({}, base, { rutas: { facebook: 'navegador' } }));
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.strictEqual(r.estado.redes.facebook.estado, 'navegador');
+  assert.strictEqual(m.cuenta('facebook'), 0);
+  assert.match(m.post(Object.assign({}, base, { id: 'r2', rutas: { facebook: 'paloma' } })).error, /api" o "navegador/);
+});
+
+/* ---------------------------------------------------------------- Facebook con enlace (pieza 1.91:1) */
+prueba('Facebook con enlace y pieza «enlace»: /photos con la pieza 1.91:1 y el enlace en el mensaje; Telegram sigue con el 4:5', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {}; m.archivos.e = {};
+  m.poner('anuncios/mesa-e', anuncioMesa({ texto: 'Sin enlace en el texto', imagenes: { post: { id: 'p', url: 'u1' }, historia: { id: 'h', url: 'u2' }, enlace: { id: 'e', url: 'u3' } } }));
+  m.ctx.revisar();
+  const fb = m.envios.find(([u]) => /\/photos$/.test(u))[1].payload;
+  assert.strictEqual(fb.source.id, 'e'); assert.match(fb.message, /https:\/\/tpd\.co\/m\/1$/);
+  const tg = m.envios.find(([u]) => /sendPhoto$/.test(u))[1].payload;
+  assert.strictEqual(tg.photo.id, 'p');
+  // sin pieza de enlace: el post 4:5
+  const m2 = crearMundo(TODAS); m2.archivos.p = {}; m2.archivos.h = {};
+  m2.poner('anuncios/mesa', anuncioMesa({})); m2.ctx.revisar();
+  assert.strictEqual(m2.envios.find(([u]) => /\/photos$/.test(u))[1].payload.source.id, 'p');
+});
+
+/* ---------------------------------------------------------------- video / Reels */
+prueba('video: Reel de Página (start → rupload con file_url → finish PUBLISHED), Reel de IG y sendVideo', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {}; m.archivos.vid = { mime: 'video/mp4', tam: 10e6 };
+  m.poner('anuncios/mesa-v', anuncioMesa({ video: 'vid' }));
+  const r = m.post({ accion: 'publicar', idToken: 'token-admin', anuncioId: 'mesa-v' });
+  assert.ok(Object.keys(r.publicado).filter((k) => k[0] !== '_').every((k) => r.publicado[k].ok), JSON.stringify(r.publicado));
+  assert.strictEqual(m.cuenta('facebook'), 0, 'no usa /photos');
+  assert.strictEqual(m.cuenta('facebook_reel_inicio'), 1); assert.strictEqual(m.cuenta('facebook_subida'), 1); assert.strictEqual(m.cuenta('facebook_reel_fin'), 1);
+  const subida = m.envios.find(([u]) => u.startsWith('https://rupload'))[1];
+  assert.match(subida.headers.file_url, /uc\?export=download&id=vid/); assert.match(subida.headers.Authorization, /^OAuth /);
+  const fin = m.envios.filter(([u]) => /video_reels$/.test(u))[1][1].payload;
+  assert.strictEqual(fin.video_state, 'PUBLISHED'); assert.strictEqual(fin.video_id, 'vr1'); assert.strictEqual(fin.description, 'Hola mesa');
+  assert.strictEqual(r.publicado.facebook.id, 'vr1');
+  const ig = m.envios.find(([, o]) => o.payload && o.payload.media_type === 'REELS')[1].payload;
+  assert.match(ig.video_url, /id=vid/); assert.strictEqual(ig.caption, 'Hola mesa');
+  assert.strictEqual(m.cuenta('instagram_reel'), 1); assert.strictEqual(m.cuenta('instagram_historia'), 1, 'la historia sigue siendo imagen');
+  assert.strictEqual(m.cuenta('telegram_video'), 1); assert.strictEqual(m.cuenta('telegram'), 0);
+  assert.strictEqual(JSON.parse(m.props.REELS_FACEBOOK).length, 1); assert.ok(!m.props.REELS_INSTAGRAM, 'Instagram usa content_publishing_limit');
+  assert.strictEqual(m.archivos.vid.compartido, true, 'el video queda compartido con el enlace');
+  assert.ok(m.envios.every(([u]) => !/graph\.facebook\.com\/v26|graph\.facebook\.com\/v2[0-4]/.test(u)), 'usa GRAPH_VERSION_DEF');
+});
+
+prueba('video: si Meta no descarga el MP4 por file_url, se suben los bytes; MP4 inválido o fuera de la carpeta = error claro', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {}; m.archivos.vid = { mime: 'video/mp4', tam: 10e6 }; m.archivos.mov = { mime: 'video/quicktime' };
+  m.fallos.facebook_subida = [{ texto: 'could not fetch file_url' }];
+  m.poner('anuncios/mesa-v', anuncioMesa({ video: 'vid', redes: ['facebook'] }));
+  m.ctx.revisar();
+  assert.strictEqual(m.cuenta('facebook_subida'), 2);
+  const bytes = m.envios.filter(([u]) => u.startsWith('https://rupload'))[1][1];
+  assert.strictEqual(bytes.headers.offset, '0'); assert.strictEqual(bytes.headers.file_size, String(10e6));
+  assert.strictEqual(m.doc('anuncios/mesa-v').publicado.facebook.ok, true);
+  m.poner('anuncios/mesa-m', anuncioMesa({ video: { id: 'mov' }, redes: ['telegram'] }));
+  m.ctx.revisar();
+  assert.match(m.doc('anuncios/mesa-m').publicado['telegram:@canal'].error, /MP4/);
+});
+
+prueba('tope de 30 Reels en 24 h: espera sin gastar intentos y sale cuando se libera el cupo', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {}; m.archivos.vid = { mime: 'video/mp4', tam: 1e6 };
+  const base = Date.parse('2026-11-14T15:00:00Z');
+  m.props.REELS_FACEBOOK = JSON.stringify(Array.from({ length: 30 }, (_, i) => new Date(base - (23 * 60 - i) * 60000).toISOString()));
+  m.poner('anuncios/mesa-v', anuncioMesa({ video: 'vid', redes: ['facebook'] }));
+  m.ctx.revisar();
+  let f = m.doc('anuncios/mesa-v').publicado.facebook;
+  assert.strictEqual(m.cuenta('facebook_reel_inicio'), 0);
+  assert.strictEqual(f.ok, false); assert.strictEqual(f.intentos || 0, 0); assert.match(f.error, /límite 30/); assert.ok(f.proximo_intento);
+  m.adelantar(30); m.ctx.revisar(); assert.strictEqual(m.cuenta('facebook_reel_inicio'), 0, 'todavía no se libera');
+  m.adelantar(35); m.ctx.revisar();
+  assert.strictEqual(m.cuenta('facebook_reel_inicio'), 1);
+  f = m.doc('anuncios/mesa-v').publicado.facebook;
+  assert.strictEqual(f.ok, true); assert.strictEqual(f.intentos, 1);
+});
+
+/* ---------------------------------------------------------------- Instagram solo JPEG y URL de respaldo */
+prueba('Instagram: PNG se convierte a una copia JPEG una sola vez; WebP que no convierte = error claro sin llamar a Meta', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = { mime: 'image/png' }; m.archivos.h = { mime: 'image/png' };
+  m.poner('anuncios/mesa-png', anuncioMesa({ redes: ['instagram'] }));
+  m.ctx.revisar();
+  const urls = m.envios.filter(([u]) => /\/media$/.test(u)).map(([, o]) => o.payload.image_url);
+  const copias = Object.keys(m.archivos).filter((k) => /-ig\.jpg$/.test(m.archivos[k].nombre || ''));
+  assert.strictEqual(copias.length, 2, 'una copia por pieza');
+  assert.ok(urls.every((u) => copias.some((c) => u.endsWith('/d/' + c))), urls.join(','));
+  m.post({ accion: 'cola_reintentar', idToken: 'token-admin', anuncioId: 'mesa-png' });
+  assert.strictEqual(Object.keys(m.archivos).filter((k) => /-ig\.jpg$/.test(m.archivos[k].nombre || '')).length, 2, 'no duplica copias');
+  const m2 = crearMundo(TODAS);
+  m2.archivos.p = { mime: 'image/webp', noConvierte: true }; m2.archivos.h = {};
+  m2.poner('anuncios/mesa-w', anuncioMesa({ redes: ['instagram'], imagenes: { post: { id: 'p', url: 'u1' } } }));
+  m2.ctx.revisar();
+  assert.match(m2.doc('anuncios/mesa-w').publicado.instagram.error, /solo acepta JPEG.*image\/webp/);
+  assert.strictEqual(m2.cuenta('instagram'), 0);
+});
+
+prueba('Instagram: si no descarga la imagen de lh3 prueba la URL de respaldo; si tampoco, error legible', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {};
+  m.fallos.instagram = [{ texto: 'Media could not be fetched from this uri', codigo: 9004 }];
+  m.poner('anuncios/mesa-i', anuncioMesa({ redes: ['instagram'], imagenes: { post: { id: 'p', url: 'u1' } } }));
+  m.ctx.revisar();
+  const urls = m.envios.filter(([u]) => /\/media$/.test(u)).map(([, o]) => o.payload.image_url);
+  assert.deepStrictEqual(urls, ['https://lh3.googleusercontent.com/d/p', 'https://drive.google.com/uc?export=download&id=p']);
+  assert.strictEqual(m.doc('anuncios/mesa-i').publicado.instagram.ok, true);
+  const m2 = crearMundo(TODAS);
+  m2.archivos.p = {};
+  m2.fallos.instagram = [{ texto: 'Media could not be fetched from this uri', codigo: 9004 }, { texto: 'Media could not be fetched from this uri', codigo: 9004 }];
+  m2.poner('anuncios/mesa-i', anuncioMesa({ redes: ['instagram'], imagenes: { post: { id: 'p', url: 'u1' } } }));
+  m2.ctx.revisar();
+  assert.match(m2.doc('anuncios/mesa-i').publicado.instagram.error, /^Instagram no pudo descargar la imagen desde Drive/);
+});
+
+/* ---------------------------------------------------------------- guardarImagen no borra lo publicado */
+prueba('subir con «reemplaza»: si un anuncio ya publicado usa la imagen va a Anteriores/, si no a la papelera', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.viejo = {}; m.archivos.suelto = {};
+  m.poner('anuncios/mesa-pub', anuncioMesa({ imagenes: { post: { id: 'viejo', url: 'u' } }, publicado: { facebook: { ok: true, id: '1' } } }));
+  const datos = Buffer.from('jpg').toString('base64');
+  let r = m.post({ accion: 'subir', idToken: 'token-admin', tipo: 'post', mime: 'image/jpeg', datos, reemplaza: 'viejo' });
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.ok(!m.archivos.viejo.papelera, 'no va a la papelera'); assert.strictEqual(m.archivos.viejo.movido, 'Anteriores');
+  r = m.post({ accion: 'subir', idToken: 'token-admin', tipo: 'enlace', mime: 'image/jpeg', datos, reemplaza: 'suelto' });
+  assert.ok(r.ok, JSON.stringify(r));
+  assert.strictEqual(m.archivos.suelto.papelera, true);
+});
+
+/* ---------------------------------------------------------------- video_rel (carpeta del podcast) */
+const REL = '2026-11-20 - Mythos/TikTok/Ep 01-02 · La cripta.mp4';
+prueba('video_rel: busca la carpeta del podcast por nombre (y guarda CARPETA_PODCAST_ID), baja por la ruta y comparte el MP4', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.h = {}; m.archivos.pod = { nombre: 'Ep 01-02 · La cripta.mp4', mime: 'video/mp4', tam: 5e6 };
+  m.poner('anuncios/mesa-r', anuncioMesa({ video_rel: REL, redes: ['facebook', 'telegram'] }));
+  m.ctx.revisar();
+  const a = m.doc('anuncios/mesa-r');
+  assert.strictEqual(a.publicado.facebook.ok, true, JSON.stringify(a.publicado));
+  assert.strictEqual(a.publicado['telegram:@canal'].ok, true);
+  assert.strictEqual(m.props.CARPETA_PODCAST_ID, 'carpeta1', 'se guarda la carpeta encontrada por nombre');
+  assert.match(m.envios.find(([u]) => u.startsWith('https://rupload'))[1].headers.file_url, /id=pod$/);
+  assert.strictEqual(m.cuenta('telegram_video'), 1);
+  assert.strictEqual(m.archivos.pod.compartido, true);
+  // con CARPETA_PODCAST_ID no se busca por nombre (aunque el nombre no exista)
+  const m2 = crearMundo(Object.assign({ CARPETA_PODCAST_ID: 'carpeta1' }, TODAS));
+  m2.carpetasFaltan = ['Tazón para Dos - Podcast', 'Tazón para Dos · Podcast'];
+  m2.archivos.p = {}; m2.archivos.pod = { nombre: 'Ep 01-02 · La cripta.mp4', mime: 'video/mp4' };
+  m2.poner('anuncios/mesa-r', anuncioMesa({ video: { rel: REL }, redes: ['telegram'] }));
+  m2.ctx.revisar();
+  assert.strictEqual(m2.doc('anuncios/mesa-r').publicado['telegram:@canal'].ok, true);
+});
+
+prueba('video_rel: «..», carpeta o archivo que no están y carpeta del podcast ausente dan errores claros', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.pod = { nombre: 'Ep 01-02 · La cripta.mp4', mime: 'video/mp4' };
+  const err = (rel, prep) => {
+    const w = crearMundo(TODAS); w.archivos.p = {}; w.archivos.pod = { nombre: 'Ep 01-02 · La cripta.mp4', mime: 'video/mp4' };
+    if (prep) prep(w);
+    w.poner('anuncios/x', anuncioMesa({ video_rel: rel, redes: ['telegram'] })); w.ctx.revisar();
+    return w.doc('anuncios/x').publicado['telegram:@canal'].error;
+  };
+  assert.match(err('../Mesas/x.mp4'), /Ruta de video no válida/);
+  assert.match(err('Otra/TikTok/Ep 01-02 · La cripta.mp4', (w) => { w.carpetasFaltan = ['Otra']; }), /No encuentro la carpeta «Otra»/);
+  assert.match(err('2026-11-20 - Mythos/TikTok/no-existe.mp4'), /No encuentro el video .*no-existe\.mp4/);
+  assert.match(err(REL, (w) => { w.carpetasFaltan = ['Tazón para Dos - Podcast', 'Tazón para Dos · Podcast']; }), /CARPETA_PODCAST_ID/);
+  assert.strictEqual(m.cuenta('telegram_video'), 0);
+});
+
+prueba('cola_encolar acepta video_rel (lo valida) y cola_navegador_pendientes entrega su URL', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.pod = { nombre: 'Ep 01-02 · La cripta.mp4', mime: 'video/mp4' };
+  const base = { accion: 'cola_encolar', clave: CLAVE, id: 'v1', texto: 't', redes: ['facebook'], rutas: { facebook: 'navegador' }, publicar_en: '2026-11-14T10:00', imagen: IMG };
+  assert.match(m.post(Object.assign({}, base, { video_rel: 'x/no.mp4' })).error, /No encuentro el video/);
+  const r = m.post(Object.assign({}, base, { video_rel: REL, publicar_ya: true }));
+  assert.ok(r.ok, JSON.stringify(r)); assert.strictEqual(r.estado.video, true);
+  const l = m.post({ accion: 'cola_navegador_pendientes', clave: CLAVE }).pendientes;
+  assert.strictEqual(l[0].video_rel, REL); assert.match(l[0].video, /id=pod$/);
+});
+
+/* ---------------------------------------------------------------- estado oficial del Reel de Facebook */
+prueba('Reel de Facebook: «ready» sin publish_status=published no es publicado; upload_failed es error', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.vid = { mime: 'video/mp4' };
+  m.estadoFb = { video_status: 'ready', publishing_phase: { publish_status: 'not_published' } };
+  m.poner('anuncios/v1', anuncioMesa({ video: 'vid', redes: ['facebook'] }));
+  m.ctx.revisar();
+  const f = m.doc('anuncios/v1').publicado.facebook;
+  assert.strictEqual(f.ok, true); assert.strictEqual(f.procesando, true, 'aceptado pero sin confirmar'); assert.strictEqual(f.id, 'vr1');
+  assert.strictEqual(m.envios.filter(([u]) => /vr1\?fields=status/.test(u)).length, 6);
+  const m2 = crearMundo(TODAS);
+  m2.archivos.p = {}; m2.archivos.vid = { mime: 'video/mp4' };
+  m2.estadoFb = { video_status: 'upload_failed' };
+  m2.poner('anuncios/v1', anuncioMesa({ video: 'vid', redes: ['facebook'] }));
+  m2.ctx.revisar();
+  assert.match(m2.doc('anuncios/v1').publicado.facebook.error, /upload_failed/);
+  const m3 = crearMundo(TODAS);
+  m3.archivos.p = {}; m3.archivos.vid = { mime: 'video/mp4' };
+  m3.poner('anuncios/v1', anuncioMesa({ video: 'vid', redes: ['facebook'] }));
+  m3.ctx.revisar();
+  const f3 = m3.doc('anuncios/v1').publicado.facebook;
+  assert.strictEqual(f3.ok, true); assert.ok(!f3.procesando, 'published = salió');
+});
+
+/* ---------------------------------------------------------------- Instagram: cupo, estados y subida reanudable */
+prueba('Instagram: content_publishing_limit lleno espera sin gastar intentos; con cupo sale', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {};
+  m.cuotaIg = 100;
+  m.poner('anuncios/i', anuncioMesa({ redes: ['instagram'], imagenes: { post: { id: 'p', url: 'u1' } } }));
+  m.ctx.revisar();
+  let f = m.doc('anuncios/i').publicado.instagram;
+  assert.strictEqual(m.cuenta('instagram'), 0); assert.strictEqual(f.intentos || 0, 0); assert.match(f.error, /100 de 100/);
+  m.cuotaIg = 40; m.adelantar(61); m.ctx.revisar();
+  f = m.doc('anuncios/i').publicado.instagram;
+  assert.strictEqual(f.ok, true); assert.strictEqual(f.intentos, 1);
+});
+
+prueba('Instagram: IN_PROGRESS se sondea (máx. 5 esperas), PUBLISHED no repite media_publish, sin terminar = error reintentable', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {};
+  m.estadosIg = ['IN_PROGRESS', 'IN_PROGRESS', 'FINISHED'];
+  m.poner('anuncios/i', anuncioMesa({ redes: ['instagram'], imagenes: { post: { id: 'p', url: 'u1' } } }));
+  m.ctx.revisar();
+  assert.strictEqual(m.doc('anuncios/i').publicado.instagram.ok, true);
+  assert.strictEqual(m.envios.filter(([u]) => /status_code/.test(u)).length, 3);
+  const m2 = crearMundo(TODAS);
+  m2.archivos.p = {}; m2.estadosIg = ['PUBLISHED'];
+  m2.poner('anuncios/i', anuncioMesa({ redes: ['instagram'], imagenes: { post: { id: 'p', url: 'u1' } } }));
+  m2.ctx.revisar();
+  assert.strictEqual(m2.doc('anuncios/i').publicado.instagram.ok, true);
+  assert.strictEqual(m2.envios.filter(([u]) => /media_publish$/.test(u)).length, 0);
+  const m3 = crearMundo(TODAS);
+  m3.archivos.p = {}; m3.archivos.vid = { mime: 'video/mp4' };
+  m3.estadosIg = Array(10).fill('IN_PROGRESS');
+  m3.poner('anuncios/i', anuncioMesa({ video: 'vid', redes: ['instagram'] }));
+  m3.ctx.revisar();
+  const f = m3.doc('anuncios/i').publicado.instagram;
+  assert.match(f.error, /sigue procesando el video/); assert.strictEqual(f.agotado, false);
+  assert.strictEqual(m3.envios.filter(([u]) => /status_code/.test(u)).length, 6, '1 + 5 esperas de 1 min');
+});
+
+prueba('Instagram Reel: si no descarga el MP4 de Drive, usa upload_type=resumable por rupload (ig-api-upload) con file_url', () => {
+  const m = crearMundo(TODAS);
+  m.archivos.p = {}; m.archivos.vid = { mime: 'video/mp4', tam: 2e6 };
+  m.fallos.instagram_reel = [{ texto: 'Media could not be fetched from this uri', codigo: 9004 }];
+  m.poner('anuncios/i', anuncioMesa({ video: 'vid', redes: ['instagram'] }));
+  m.ctx.revisar();
+  assert.strictEqual(m.doc('anuncios/i').publicado.instagram.ok, true, JSON.stringify(m.doc('anuncios/i').publicado));
+  const reanudable = m.envios.find(([, o]) => o.payload && o.payload.upload_type === 'resumable');
+  assert.ok(reanudable); assert.strictEqual(reanudable[1].payload.media_type, 'REELS'); assert.ok(!reanudable[1].payload.video_url);
+  const sub = m.envios.find(([u]) => u.startsWith('https://rupload.facebook.com/ig-api-upload/'))[1];
+  assert.match(sub.headers.file_url, /id=vid/); assert.match(sub.headers.Authorization, /^OAuth /);
+  // si tampoco por file_url: bytes
+  const m2 = crearMundo(TODAS);
+  m2.archivos.p = {}; m2.archivos.vid = { mime: 'video/mp4', tam: 2e6 };
+  m2.fallos.instagram_reel = [{ texto: 'Media could not be fetched from this uri', codigo: 9004 }];
+  m2.fallos.instagram_subida = [{ texto: 'could not fetch file_url' }];
+  m2.poner('anuncios/i', anuncioMesa({ video: 'vid', redes: ['instagram'] }));
+  m2.ctx.revisar();
+  assert.strictEqual(m2.doc('anuncios/i').publicado.instagram.ok, true);
+  assert.strictEqual(m2.envios.filter(([u]) => u.includes('ig-api-upload'))[1][1].headers.file_size, String(2e6));
 });
 
 console.log(`\n${ok} pruebas bien, ${fallas} con fallas`);

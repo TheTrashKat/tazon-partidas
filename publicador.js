@@ -1,9 +1,14 @@
 /* Publicador de partidas · Tazón para Dos
-   - Dibuja el post (4:5) y la historia (9:16) con las plantillas «partida_post» y «partida_historia» del kit de marca.
-   - «Enviar a revisión» sube las dos imágenes a Google Drive (por el script de Apps Script, apps-script/Codigo.gs)
+   - Dibuja el post (4:5) y la historia (9:16) con las plantillas del kit de marca. Qué plantillas hay por familia
+     (clásica, boleto, afiche, ficha) lo dice el registro único del kit: brand/publicaciones.json → tipos.mesa
+     (si no carga, se usa la lista fija FAMILIAS_FIJAS). Si el kit tiene la plantilla de enlace (tipos.mesa.enlace,
+     «partida_enlace», 1200×630) y el anuncio lleva enlace, también dibuja y sube esa pieza 1.91:1 para Facebook.
+   - «Enviar a revisión» sube las imágenes a Google Drive (por el script de Apps Script, apps-script/Codigo.gs)
      y guarda el anuncio en Firestore («anuncios/<id>», estado: pendiente).
    - «Aprobar» cambia el estado a «aprobada» y le pide al script que publique en Telegram, Facebook e Instagram;
-     el script guarda el resultado por red en el anuncio y reintenta solo cada 10 minutos.
+     el script guarda el resultado por red en el anuncio y reintenta solo (revisión cada 5 minutos).
+   - Facebook sale por la API (por defecto) o por el navegador del PC («rutas.facebook»: api | navegador), por anuncio;
+     el valor por defecto se elige en Ajustes.
    - WhatsApp no permite publicar por API en grupos ni canales: «Compartir» abre el menú del teléfono con la imagen y el texto.
    - Las mesas que los GMs crean en la plataforma aparecen en «Revisión» hasta que tengan anuncio; «Preparar anuncio»
      (o ?mesa=<id> en la URL) llena el formulario. El anuncio guarda «mesa» con su id. */
@@ -28,14 +33,35 @@ import {
   });
   const auth = getAuth(app), db = getFirestore(app);
   const D = window.TPDDraw, T = window.TPD;
-  // Familias de plantilla del kit: clásica (la de siempre), ficha, boleto y afiche
-  const FAMILIAS = {
+  // Familias de plantilla: se leen de brand/publicaciones.json del kit (cargarRegistro); esta lista fija es el respaldo
+  const FAMILIAS_FIJAS = {
     clasica: ['partida_post', 'partida_historia'],
     ficha: ['partida_ficha_post', 'partida_ficha_historia'],
     boleto: ['partida_boleto_post', 'partida_boleto_historia'],
     afiche: ['partida_afiche_post', 'partida_afiche_historia'],
   };
-  const plantillasDe = (fam) => { const [p, h] = FAMILIAS[fam] || FAMILIAS.clasica; return { post: byId(p), historia: byId(h) }; };
+  const NOMBRE_FAMILIA = { clasica: 'Clásica (partida)', ficha: 'Ficha', boleto: 'Boleto', afiche: 'Afiche' };
+  let FAMILIAS = FAMILIAS_FIJAS;
+  let ENLACE_ID = 'partida_enlace'; // pieza 1.91:1 (1200×630) para Facebook con enlace: solo si el kit la tiene
+  const plantillasDe = (fam) => { const [p, h] = FAMILIAS[fam] || FAMILIAS.clasica || FAMILIAS_FIJAS.clasica; return { post: byId(p), historia: byId(h) }; };
+  const plantillaEnlace = () => byId(ENLACE_ID) || null;
+  async function cargarRegistro() {
+    try {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 5000);
+      const r = await fetch(KIT + 'brand/publicaciones.json', { signal: ctl.signal, cache: 'no-cache' }); clearTimeout(t);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const mesa = ((await r.json()).tipos || {}).mesa || {};
+      const fams = Object.fromEntries(Object.entries(mesa.familias || {})
+        .filter(([, f]) => f && byId(f.post) && byId(f.historia)).map(([k, f]) => [k, [f.post, f.historia]]));
+      if (Object.keys(fams).length) FAMILIAS = fams;
+      if (mesa.enlace) ENLACE_ID = mesa.enlace;
+    } catch (e) { console.warn('Registro de publicaciones no cargado; uso la lista fija de familias', e); }
+    // el menú de plantillas muestra solo las familias que existen
+    const sel = $('#f-familia'), antes = sel.value;
+    sel.replaceChildren(...Object.keys(FAMILIAS).map((k) => new Option(NOMBRE_FAMILIA[k] || cap(k), k)));
+    sel.value = FAMILIAS[antes] ? antes : Object.keys(FAMILIAS)[0];
+    $('#pieza-enlace').hidden = !plantillaEnlace();
+  }
   const PLANTILLA = plantillasDe('clasica');
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -97,7 +123,14 @@ import {
 
   /* ------------------------------------------------------------ formulario */
   const form = $('#form');
-  const campos = ['titulo', 'juego', 'descripcion', 'fecha', 'cupos', 'inicio', 'fin', 'lugar', 'nivel', 'narra', 'reserva', 'cta', 'sello', 'enfoque', 'receta', 'invertir', 'familia', 'tipo'];
+  const campos = ['titulo', 'juego', 'descripcion', 'fecha', 'cupos', 'inicio', 'fin', 'lugar', 'nivel', 'narra', 'lema', 'reserva', 'cta', 'sello', 'enfoque', 'receta', 'invertir', 'familia', 'tipo', 'ruta_facebook', 'video'];
+  // Ruta de Facebook por defecto (Ajustes): "api" (Graph API desde el script) o "navegador" (bot del PC)
+  const RUTAS_FB = ['api', 'navegador'];
+  const rutaFbDef = () => (RUTAS_FB.includes(guardado.get('ruta_facebook', 'api')) ? guardado.get('ruta_facebook', 'api') : 'api');
+  // Video opcional: id (o enlace) de un MP4 en la carpeta de Drive de Tazón, o ruta dentro de la carpeta del podcast
+  // («<AAAA-MM-DD - Serie>/TikTok/Ep NN-NN · <título>.mp4», el drive_rel del Estudio TikTok) → video_rel
+  const relDeVideo = (s) => { s = String(s || '').trim().replace(/\\/g, '/'); return !/^https?:/i.test(s) && /\.mp4$/i.test(s) ? s : ''; };
+  const idDeVideo = (s) => { s = String(s || '').trim(); return (s.match(/\/d\/([\w-]{10,})/) || s.match(/[?&]id=([\w-]{10,})/) || s.match(/^([\w-]{10,})$/) || [])[1] || ''; };
   let foto = '';          // data URL reducida (la foto original no se sube: solo se usa para dibujar)
   let editando = null;    // { id, sha } cuando se edita una partida existente
   let textoManual = false;
@@ -115,6 +148,7 @@ import {
   }));
   function marcarMuestra() { $$('.muestra').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.receta === $('#f-receta').value))); }
   $('#f-lugar').value = LUGAR;
+  $('#f-ruta-fb').value = rutaFbDef();
   $('#f-reserva').value = WA_GRUPO;
   $('#f-fecha').value = proximoSabado();
   function proximoSabado() {
@@ -144,6 +178,7 @@ import {
       fecha: p.fecha ? fechaLarga(p.fecha) : '', hora: rangoHora(p.inicio, p.fin), lugar: p.lugar,
       nivel: p.nivel, cupos: p.cupos ? `${p.cupos} ${p.cupos === 1 ? 'CUPO' : 'CUPOS'}` : '',
       narra: p.narra ? `Narra: ${p.narra}` : '', cta: p.cta, sello: p.sello, usuario: USUARIO,
+      lema: p.lema || '', enlace: p.reserva || '',
     };
   }
   function textoRedes(p) {
@@ -189,6 +224,7 @@ import {
       marcarMuestra();
       $('#prev-post').innerHTML = svg(plantillasDe(v.familia).post, v);
       $('#prev-historia').innerHTML = svg(plantillasDe(v.familia).historia, v);
+      const E = plantillaEnlace(); if (E) $('#prev-enlace').innerHTML = svg(E, v);
       if (!textoManual) $('#f-texto').value = textoRedes(p);
       guardado.set('borrador', { ...p, foto, editando, mesaId, texto: $('#f-texto').value, textoManual });
     });
@@ -234,8 +270,10 @@ import {
   }
   async function piezas() {
     const v = valores(leer());
-    const P = plantillasDe(v.familia);
-    return { post: await jpeg(P.post, v), historia: await jpeg(P.historia, v) };
+    const P = plantillasDe(v.familia), E = plantillaEnlace();
+    const out = { post: await jpeg(P.post, v), historia: await jpeg(P.historia, v) };
+    if (E) out.enlace = await jpeg(E, v); // 1.91:1, solo si el kit ya tiene la plantilla
+    return out;
   }
   const idPartida = (p) => `${p.fecha}-${slug(p.titulo)}`;
   $('#b-descargar').addEventListener('click', async () => {
@@ -243,6 +281,7 @@ import {
     estado('Preparando imágenes…');
     const pz = await piezas();
     descargar(idPartida(p) + '-post.jpg', pz.post); descargar(idPartida(p) + '-historia.jpg', pz.historia);
+    if (pz.enlace) descargar(idPartida(p) + '-enlace.jpg', pz.enlace);
     estado('✅ Imágenes descargadas.');
   });
   // Compartir: en el teléfono abre el menú del sistema (WhatsApp → grupo, canal o estado) con imagen + texto.
@@ -314,6 +353,8 @@ import {
     try {
       exigirAdmin();
       estado('Dibujando las piezas…');
+      const videoRel = relDeVideo(p.video), video = videoRel ? '' : idDeVideo(p.video);
+      if (p.video && !video && !videoRel) throw new Error('El video debe ser el id o enlace de un MP4 en la carpeta de Drive, o su ruta en la carpeta del podcast (…/TikTok/….mp4).');
       const pz = await piezas();
       let id = editando?.id || idPartida(p);
       if (!editando) for (let n = 2; (await getDoc(doc(db, 'anuncios', id))).exists(); n++) id = `${idPartida(p)}-${n}`;
@@ -323,12 +364,16 @@ import {
         post: await subirImagen(pz.post, 'post', `${id}-post.jpg`, previo.imagenes?.post?.id),
         historia: await subirImagen(pz.historia, 'historia', `${id}-historia.jpg`, previo.imagenes?.historia?.id),
       };
+      // pieza 1.91:1: el script la usa en Facebook (ruta api) cuando el anuncio lleva enlace
+      if (pz.enlace && p.reserva) imagenes.enlace = await subirImagen(pz.enlace, 'enlace', `${id}-enlace.jpg`, previo.imagenes?.enlace?.id);
       const partida = {
         id, estado: 'pendiente', creada: previo.creada || new Date().toISOString(), actualizada: new Date().toISOString(),
         autor: perfil.uid,
         titulo: p.titulo, juego: p.juego, descripcion: p.descripcion, fecha: p.fecha, inicio: p.inicio, fin: p.fin, lugar: p.lugar,
         nivel: p.nivel, cupos: p.cupos, narra: p.narra, reserva: p.reserva, texto: $('#f-texto').value,
         mesa: mesaId || previo.mesa || '',
+        rutas: { facebook: RUTAS_FB.includes(p.ruta_facebook) ? p.ruta_facebook : 'api' },
+        video, video_rel: videoRel,
         diseno: { receta: p.receta, invertir: p.invertir, enfoque: p.enfoque, cta: p.cta, sello: p.sello, con_imagen: !!foto },
         imagenes,
       };
@@ -375,7 +420,11 @@ import {
     const f = fechaLocal(p.fecha);
     const redes = Object.entries(p.publicado || {}).filter(([k]) => !k.startsWith('_')).map(([k, r]) => {
       const nombre = REDES[k.split(':')[0]] || k; const extra = k.includes(':') ? ' ' + k.split(':').slice(1).join(':') : '';
-      return `<span class="${r.ok ? 'ok' : 'error'}" title="${D.esc(r.error || r.fecha || '')}">${r.ok ? '✓' : '✗'} ${D.esc(nombre + extra)}</span>`;
+      if (r.delegado && !r.ok && !r.agotado) {
+        const t = r.en_curso ? 'el navegador del PC lo está publicando' : (r.error ? 'último error: ' + r.error : 'espera al navegador del PC');
+        return `<span class="espera" title="${D.esc(t)}">⇢ ${D.esc(nombre)} (navegador)</span>`;
+      }
+      return `<span class="${r.ok ? 'ok' : 'error'}" title="${D.esc(r.error || r.url || r.fecha || '')}">${r.ok ? '✓' : '✗'} ${D.esc(nombre + extra)}${r.delegado ? ' (navegador)' : ''}</span>`;
     }).join('');
     const avisoMesa = p.mesa && mesasEstado[p.mesa] === 'cancelada' && p.estado !== 'cancelada' && !pasada;
     el.innerHTML = `<div class="piezas-mini">
@@ -408,7 +457,8 @@ import {
     };
     if (p.estado === 'pendiente') {
       accion(bs, 'Aprobar y publicar ↗', 'primario', async () => {
-        if (!confirmar(`¿Publicar «${p.titulo}» en Telegram, Facebook e Instagram?`)) return;
+        const aviso = p.rutas?.facebook === 'navegador' ? '\nFacebook va por el navegador del PC: sale cuando el bot lo recoja.' : '';
+        if (!confirmar(`¿Publicar «${p.titulo}» en Telegram, Facebook e Instagram?${aviso}`)) return;
         exigirAdmin();
         await guardarEstado(p, { estado: 'aprobada', texto: $('[data-texto]', el).value, aprobada: new Date().toISOString() });
         st.textContent = 'Publicando…';
@@ -442,7 +492,8 @@ import {
   }
   function cargarEnFormulario(p) {
     const d = p.diseno || {};
-    escribir({ ...p, receta: d.receta || 'general', invertir: !!d.invertir, enfoque: d.enfoque || 'centro', cta: d.cta || 'ESCRÍBENOS PARA RESERVAR', sello: d.sello || '' });
+    escribir({ ...p, receta: d.receta || 'general', invertir: !!d.invertir, enfoque: d.enfoque || 'centro', cta: d.cta || 'ESCRÍBENOS PARA RESERVAR', sello: d.sello || '',
+      ruta_facebook: p.rutas?.facebook || 'api', video: p.video_rel || (typeof p.video === 'string' ? p.video : (p.video?.id || '')) });
     editando = { id: p.id, datos: p }; mesaId = p.mesa || '';
     foto = ''; mostrarFoto();
     textoManual = true; $('#f-texto').value = p.texto || '';
@@ -524,7 +575,7 @@ import {
       titulo: m.titulo || '', juego: m.sistema || '', descripcion, fecha, inicio, fin,
       cupos: libres || m.cupos || '', lugar: m.modalidad === 'online' ? 'En línea' : (m.lugar || LUGAR),
       nivel: etiquetas.includes('principiantes') ? 'Para principiantes' : 'Todo nivel',
-      narra: m.gmNombre || '', reserva: new URL(`mesas/${m.id}`, WEB_BASE).href, cta: 'INSCRÍBETE EN LA WEB',
+      narra: m.gmNombre || '', lema: m.lema || '', reserva: new URL(`mesas/${m.id}`, WEB_BASE).href, cta: 'INSCRÍBETE EN LA WEB',
       // Personalización que eligió el GM en la web
       receta: { teal: 'general', coral: 'mesa', sun: 'convocatoria', ink: 'podcast' }[m.color] || 'general',
       enfoque: { arriba: 'arriba', abajo: 'abajo' }[m.enfoque] || 'centro', invertir: false,
@@ -549,6 +600,12 @@ import {
 
   /* ------------------------------------------------------------ ajustes: cuenta */
   $('#a-servidor').value = servidorUrl();
+  $('#a-ruta-fb').value = rutaFbDef();
+  $('#a-ruta-fb').addEventListener('change', (e) => {
+    guardado.set('ruta_facebook', e.target.value);
+    if (!editando) { $('#f-ruta-fb').value = e.target.value; actualizar(); } // el anuncio nuevo toma el valor por defecto
+    estado('✅ Facebook por defecto: ' + (e.target.value === 'navegador' ? 'navegador del PC.' : 'API de Meta.'), '#estado-ajustes');
+  });
   $('#b-entrar').addEventListener('click', async () => {
     try { await signInWithPopup(auth, new GoogleAuthProvider()); } catch (err) { estado('❌ ' + err.message, '#estado-ajustes'); }
   });
@@ -595,7 +652,9 @@ import {
     const b = guardado.get('borrador');
     if (b) { escribir(b); foto = b.foto || ''; editando = b.editando || null; mesaId = b.mesaId || ''; textoManual = !!b.textoManual; if (b.texto) $('#f-texto').value = b.texto; mostrarFoto(); if (editando) $('#titulo-form').textContent = 'Editar partida'; }
     actualizar();
-    await cargarFuentes(); actualizar();
+    await Promise.all([cargarFuentes(), cargarRegistro()]);
+    if (b?.familia && FAMILIAS[b.familia]) $('#f-familia').value = b.familia;
+    actualizar();
     const t = location.hash.slice(1);
     mostrarTab(['nueva', 'revision', 'ajustes'].includes(t) ? t : 'nueva');
     const pedida = new URLSearchParams(location.search).get('mesa');

@@ -84,7 +84,7 @@
   .pildora.pendiente { background: var(--sun); } .pildora.aprobada { background: var(--teal); } .pildora.cancelada { background: var(--cream); } .pildora.pasada { background: #ddd; }
   .redes { display: flex; flex-wrap: wrap; gap: 4px; font-size: 13px; }
   .redes span { padding: 2px 8px; border-radius: 8px; background: var(--cream); border: 1px solid rgba(40,32,59,.3); }
-  .redes .ok { background: #d9f7e5; } .redes .error { background: #fbdde2; }
+  .redes .ok { background: #d9f7e5; } .redes .error { background: #fbdde2; } .redes .espera { background: #fdf0cc; }
   .mesas { margin-top: 16px; padding: 16px; border: 3px solid var(--ink); border-radius: 18px; background: var(--cream); }
   .mesas h3 { font: 800 22px/1 'Barlow Condensed', sans-serif; text-transform: uppercase; margin: 0 0 6px; display: flex; gap: 8px; align-items: center; }
   .mesas .badge { display: inline-block; min-width: 22px; padding: 0 6px; border-radius: 999px; background: var(--coral); font: 700 14px/22px 'Barlow', sans-serif; text-align: center; }
@@ -157,6 +157,8 @@
     </select>
     <label for="f-narra">Quién narra (opcional)</label>
     <input type="text" id="f-narra" name="narra" placeholder="Nombre o apodo, solo si da permiso">
+    <label for="f-lema">Lema del GM (opcional, una línea)</label>
+    <input type="text" id="f-lema" name="lema" maxlength="70" placeholder="Una frase corta">
     <label for="f-reserva">Enlace para reservar</label>
     <input type="url" id="f-reserva" name="reserva">
     <label for="f-cta">Texto del botón</label>
@@ -185,6 +187,17 @@
     <select id="f-tipo" name="tipo"><option value="rol">Mesa de rol</option><option value="mesa">Juegos de mesa</option></select>
     <label class="check"><input type="checkbox" id="f-quitar" > Quitar la imagen</label>
 
+    <div class="grupo">Dónde sale</div>
+    <label for="f-ruta-fb">Facebook por</label>
+    <select id="f-ruta-fb" name="ruta_facebook">
+      <option value="api">API de Meta (sale al aprobar)</option>
+      <option value="navegador">Navegador del PC (bot de Business Suite)</option>
+    </select>
+    <p class="ayuda">Con «navegador» el script no publica en Facebook: lo deja en la cola del PC. Instagram y Telegram salen igual por API. El valor por defecto se cambia en Ajustes.</p>
+    <label for="f-video">Video para Reel (opcional)</label>
+    <input type="text" id="f-video" name="video" placeholder="Id o enlace del MP4 en Drive, o ruta en la carpeta del podcast (…/TikTok/Ep 01-02 · ….mp4)">
+    <p class="ayuda">Si pones un video, sale como Reel en Facebook e Instagram y como video en Telegram (MP4 H.264 + AAC, máximo 50 MB para Telegram). La historia sigue siendo la imagen. Reels de Facebook: 3–90 s, 24–60 fps, mínimo 540×960.</p>
+
     <div class="acciones">
       <button type="submit" class="boton primario" id="b-enviar">Enviar a revisión ↗</button>
       <button type="button" class="boton" id="b-descargar">Descargar imágenes</button>
@@ -198,6 +211,7 @@
     <div class="piezas">
       <div class="pieza"><p>Post 4:5 · Instagram, Facebook, Telegram, WhatsApp</p><div id="prev-post"></div></div>
       <div class="pieza h"><p>Historia 9:16 · Instagram, estado de WhatsApp</p><div id="prev-historia"></div></div>
+      <div class="pieza" id="pieza-enlace" hidden><p>Enlace 1.91:1 · Facebook con enlace (ruta API)</p><div id="prev-enlace"></div></div>
     </div>
     <div class="texto">
       <label for="f-texto">Texto que acompaña la publicación <small>(se arma solo; puedes editarlo; si cambias los datos de arriba se vuelve a armar)</small></label>
@@ -208,7 +222,7 @@
 
 <section id="revision" class="panel" hidden>
   <h2>Revisión</h2>
-  <p class="ayuda">Los anuncios pendientes no salen a ninguna red hasta que los apruebes. Al aprobar se publican en Telegram, Facebook e Instagram en menos de un minuto; si alguna red falla, se reintenta sola cada 10 minutos.</p>
+  <p class="ayuda">Los anuncios pendientes no salen a ninguna red hasta que los apruebes. Al aprobar se publican en Telegram, Facebook e Instagram en menos de un minuto (Facebook por el navegador del PC si así se eligió: «⇢ navegador»); si alguna red falla, se reintenta sola (revisión cada 5 minutos, hasta 3 intentos).</p>
   <div class="filtros">
     <button class="boton" data-filtro="pendiente">Pendientes</button>
     <button class="boton" data-filtro="aprobada">Aprobadas</button>
@@ -237,8 +251,14 @@
   <ul>
     <li><b>Mesas y anuncios:</b> Firebase (proyecto <code>tazon-para-dos</code>, colecciones <code>mesas</code> y <code>anuncios</code>).</li>
     <li><b>Imágenes:</b> carpeta <a id="enlace-carpeta" href="#" target="_blank" rel="noopener">Tazón para Dos · Mesas</a> en Google Drive (subcarpetas Portadas y Anuncios).</li>
-    <li><b>Publicación en redes:</b> el script de Apps Script de esa misma cuenta publica al aprobar y revisa cada 10 minutos lo que falte.</li>
+    <li><b>Publicación en redes:</b> el script de Apps Script de esa misma cuenta publica al aprobar y revisa cada 5 minutos lo que falte.</li>
   </ul>
+  <h3>Publicación</h3>
+  <label for="a-ruta-fb">Facebook por defecto (cada anuncio lo puede cambiar)</label>
+  <select id="a-ruta-fb">
+    <option value="api">API de Meta (desde el script)</option>
+    <option value="navegador">Navegador del PC (bot de Business Suite)</option>
+  </select>
   <details>
     <summary>Avanzado</summary>
     <label for="a-servidor">Dirección del script (Apps Script)</label>
@@ -250,6 +270,6 @@
 <script src="https://thetrashkat.github.io/tazon-para-dos-marca/editor/brand-data.js"></script>
 <script src="https://thetrashkat.github.io/tazon-para-dos-marca/editor/primitives.js"></script>
 <script src="https://thetrashkat.github.io/tazon-para-dos-marca/editor/templates.js"></script>
-<script type="module" src="publicador.js?v=20261025d"></script>
+<script type="module" src="publicador.js?v=20261128a"></script>
 </body>
 </html>

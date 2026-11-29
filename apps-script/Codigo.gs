@@ -9,7 +9,15 @@
  *    Con «redes» (["facebook","instagram","telegram"]) solo sale en esas redes. Sin esos campos se comporta como antes
  *    (sale en cuanto se aprueba, en todas las redes configuradas, si la fecha del evento no ha pasado).
  *  - COLA DEL PC: la página Publicaciones (:8790) del PC agenda piezas aquí con la clave compartida CLAVE_COLA
- *    (acciones cola_*). Esos anuncios se llaman «pc-<id de la cola>» y la clave solo puede tocar esos.
+ *    (acciones cola_*). Esos anuncios se llaman «pc-<id de la cola>» y la clave solo puede tocar esos
+ *    (salvo las acciones cola_navegador_*, que solo tocan «publicado.facebook» de anuncios delegados al navegador).
+ *  - RUTA DE FACEBOOK por anuncio: «rutas.facebook» = "api" (por defecto: Graph API desde aquí) o "navegador"
+ *    (aquí NO se publica: se marca publicado.facebook = {ok:false, delegado:"navegador"} y el bot de Business Suite
+ *    del PC lo recoge con cola_navegador_pendientes / _tomar / _resultado).
+ *  - VIDEO: un anuncio con «video» (id de un MP4 en la carpeta de Drive) o «video_rel» (ruta dentro de la carpeta
+ *    del podcast, CARPETA_PODCAST_ID; la deja el Estudio TikTok en drive_video.json) sale como Reel en Facebook e Instagram
+ *    y con sendVideo en Telegram. Tope de 30 Reels por API en 24 h en la Página de Facebook (contador propio);
+ *    Instagram se mira con content_publishing_limit (100 publicaciones por API en 24 h).
  *
  * Quién puede llamar:
  *  - personas con sesión en la plataforma: se verifica el token de Firebase y el perfil en Firestore
@@ -24,23 +32,38 @@
  * Instalación: ver apps-script/LEEME.md. Las claves de las redes van en Propiedades del script, nunca en el código:
  *   TELEGRAM_BOT_TOKEN, TELEGRAM_CHATS (separados por coma), META_PAGE_TOKEN, FB_PAGE_ID, IG_USER_ID,
  *   IG_HISTORIA (0 para no publicar la historia), GRAPH_VERSION (por defecto v25.0), CARPETA_ID (opcional),
- *   CLAVE_COLA (la crea la función crearClaveCola; va también en Publicaciones del PC → Ajustes de la cola).
+ *   CLAVE_COLA (la crea la función crearClaveCola; va también en Publicaciones del PC → Ajustes de la cola),
+ *   CARPETA_PODCAST_ID (opcional: carpeta «Tazón para Dos - Podcast»; sin ella se busca por nombre y se guarda).
+ *   Contador interno (no tocar): REELS_FACEBOOK (fechas de los Reels de Facebook de las últimas 24 h).
  */
 
 const PROYECTO = 'tazon-para-dos';
 const FIREBASE_KEY = 'AIzaSyBDE5_lvYBKD8MYAXAimF7QF_SH5QxH36E'; // pública, igual que en la web
 const FIRESTORE = `https://firestore.googleapis.com/v1/projects/${PROYECTO}/databases/(default)/documents`;
 const CARPETA_NOMBRE = 'Tazón para Dos · Mesas';
-const TIPOS = { portada: 'Portadas', post: 'Anuncios', historia: 'Anuncios' };
+const CARPETA_PODCAST_NOMBRES = ['Tazón para Dos - Podcast', 'Tazón para Dos · Podcast']; // respaldo si falta CARPETA_PODCAST_ID
+const TIPOS = { portada: 'Portadas', post: 'Anuncios', historia: 'Anuncios', enlace: 'Anuncios' };
 const MAX_BYTES = 6 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024;    // tope de UrlFetchApp y de sendVideo del bot de Telegram
+// Graph API: v25.0 funciona hasta jul-2028; la más reciente es v27.0 (4-nov-2026). Se cambia con la propiedad GRAPH_VERSION.
+const GRAPH_VERSION_DEF = 'v25.0';
+const LIMITE_REELS_24H = 30;                 // Meta: 30 Reels publicados por API en 24 h móviles por Página (solo Facebook)
+const ESPERA_CUPO_IG_MIN = 60;               // cupo de Instagram lleno (content_publishing_limit): se vuelve a mirar en 1 h
+const IG_SONDEO_MS = 60 * 1000;              // Instagram: estado del contenedor cada minuto…
+const IG_ESPERA_MAX_MS = 5 * 60 * 1000;      // …máximo 5 minutos
+const FB_REEL_SONDEOS = 6;                   // Reel de Facebook: veces que se mira el estado tras el finish (cada 10 s)
+// El código global corre al empezar cada ejecución: Apps Script la corta a los 6 min, no esperar más allá de esto.
+const plazoEjecucion = Date.now() + 5.5 * 60 * 1000;
+const RUTAS_FACEBOOK = ['api', 'navegador'];
 const MAX_INTENTOS = 3;
 const ESPERA_MIN = [0, 10, 30];          // minutos de espera después del 1.º y del 2.º fallo
 const EN_CURSO_MAX_MIN = 15;             // una publicación «en curso» más vieja que esto quedó cortada
+const NAVEGADOR_MAX_MIN = 30;            // el bot del navegador del PC tiene esto para reportar lo que tomó
 const TIEMPO_MAX_MS = 4.5 * 60 * 1000;   // Apps Script corta a los 6 min: no empezar redes nuevas después de esto
 const ZONA = 'America/Bogota';           // Colombia no tiene horario de verano: siempre UTC-5
 const DESFASE = '-05:00';
 const REDES_COLA = ['facebook', 'instagram', 'telegram'];
-const VERSION = 'cola-2026-11';
+const VERSION = 'rutas-reels-2026-11';
 const prop = (k, d = '') => PropertiesService.getScriptProperties().getProperty(k) || d;
 /** La hora actual (en las pruebas se reemplaza para simular el paso del tiempo). */
 function ahora() { return new Date(); }
@@ -136,20 +159,120 @@ function dentroDeCarpeta(archivo) {
   }
   return false;
 }
+/* URLs públicas de un archivo de Drive compartido «con el enlace».
+ * RIESGO (documentado en LEEME.md): ninguna es una URL oficial y estable de Google para incrustar. lh3 entrega la imagen
+ * directo (la usa la web y Meta la descarga bien hoy); «uc?export=download» es el respaldo (redirige, y con archivos
+ * grandes o muchas descargas Google puede responder una página HTML de aviso en vez del archivo).
+ * ?imagen= del propio script NO sirve como respaldo para Meta: ContentService solo entrega texto (JSON en base64). */
 const urlPublica = (id) => `https://lh3.googleusercontent.com/d/${id}`;
+const urlDescarga = (id) => `https://drive.google.com/uc?export=download&id=${id}`;
+
+/** ¿Algún anuncio que ya salió en alguna red (publicado.* ok) usa este archivo? (consulta aprobados y cancelados) */
+function archivoEnUsoPublicado(id) {
+  return ['aprobada', 'cancelada'].some((estado) => consultarAnuncios(estado).some(({ a }) => {
+    const usa = Object.keys(a.imagenes || {}).some((k) => a.imagenes[k] && a.imagenes[k].id === id) || idVideo(a) === id;
+    return usa && Object.keys(a.publicado || {}).some((k) => k.charAt(0) !== '_' && a.publicado[k] && a.publicado[k].ok);
+  }));
+}
+
+/** La pieza vieja de un anuncio: a la papelera (30 días), salvo que un anuncio ya publicado la use: esa va a «Anteriores/». */
+function retirarAnterior(reemplaza) {
+  let v;
+  try { v = DriveApp.getFileById(reemplaza); } catch (e) { return ''; /* ya no existe */ }
+  if (!dentroDeCarpeta(v)) return '';
+  if (archivoEnUsoPublicado(reemplaza)) { v.moveTo(subcarpeta('Anteriores')); return 'anteriores'; }
+  v.setTrashed(true);
+  return 'papelera';
+}
 
 function guardarImagen(subcarpetaNombre, bytes, mime, nombre, descripcion, reemplaza) {
   const archivo = subcarpeta(subcarpetaNombre).createFile(Utilities.newBlob(bytes, mime, nombre));
   archivo.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   archivo.setDescription(descripcion);
-  // Una pieza nueva reemplaza la anterior del mismo anuncio: la vieja va a la papelera (se puede recuperar 30 días).
-  if (reemplaza) { try { const v = DriveApp.getFileById(reemplaza); if (dentroDeCarpeta(v)) v.setTrashed(true); } catch (e) { /* ya no existe */ } }
+  if (reemplaza) retirarAnterior(reemplaza);
   return { id: archivo.getId(), url: urlPublica(archivo.getId()) };
+}
+
+/** Instagram solo acepta JPEG: devuelve el id de una copia JPEG (la crea una sola vez, «<nombre>-ig.jpg»). */
+function jpegParaInstagram(img) {
+  const archivo = DriveApp.getFileById(img.id);
+  const blob = archivo.getBlob();
+  if (/^image\/jpe?g$/i.test(blob.getContentType() || '')) return img.id;
+  const nombre = `${img.id}-ig.jpg`;
+  const destino = subcarpeta('Anuncios');
+  const ya = destino.getFilesByName(nombre);
+  if (ya.hasNext()) return ya.next().getId();
+  let jpg;
+  try { jpg = blob.getAs('image/jpeg'); } catch (e) {
+    throw new Error(`Instagram solo acepta JPEG y no pude convertir la imagen (${blob.getContentType()}). Súbela como JPG.`);
+  }
+  jpg.setName(nombre);
+  const copia = destino.createFile(jpg);
+  copia.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  copia.setDescription(`Copia JPEG para Instagram de ${img.id}`);
+  return copia.getId();
+}
+
+/** El video del anuncio por id: «video» puede ser el id (texto) o { id }. */
+function idVideo(a) {
+  const v = a && a.video;
+  if (!v) return '';
+  return String(typeof v === 'string' ? v : v.id || '').trim();
+}
+/** El video del anuncio por ruta: «video_rel» (o «video.rel») relativa a la carpeta de Drive del podcast,
+ *  como la deja el Estudio TikTok en drive_video.json → drive_rel: «<AAAA-MM-DD - Serie>/TikTok/Ep NN-NN · <título>.mp4». */
+function relVideo(a) {
+  const v = a && a.video;
+  return String((a && a.video_rel) || (v && typeof v === 'object' && v.rel) || '').trim();
+}
+const tieneVideo = (a) => !!(idVideo(a) || relVideo(a));
+
+/** Carpeta raíz del podcast en Drive: propiedad CARPETA_PODCAST_ID o, de respaldo, búsqueda por nombre (y se guarda). */
+function carpetaPodcast() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('CARPETA_PODCAST_ID');
+  if (id) return DriveApp.getFolderById(id);
+  for (let i = 0; i < CARPETA_PODCAST_NOMBRES.length; i++) {
+    const it = DriveApp.getFoldersByName(CARPETA_PODCAST_NOMBRES[i]);
+    if (it.hasNext()) { const c = it.next(); props.setProperty('CARPETA_PODCAST_ID', c.getId()); return c; }
+  }
+  throw new Error(`No encuentro la carpeta del podcast en Drive («${CARPETA_PODCAST_NOMBRES[0]}»). Pon su id en la propiedad CARPETA_PODCAST_ID.`);
+}
+/** Busca «a/b/archivo.mp4» bajando carpeta por carpeta desde la raíz del podcast (nunca sale de ella). */
+function archivoPorRuta(rel) {
+  const partes = String(rel).replace(/\\/g, '/').split('/').map((x) => x.trim()).filter(String);
+  if (!partes.length || partes.some((x) => x === '.' || x === '..')) throw new Error(`Ruta de video no válida: ${rel}`);
+  let carpetaActual = carpetaPodcast();
+  for (let i = 0; i < partes.length - 1; i++) {
+    const it = carpetaActual.getFoldersByName(partes[i]);
+    if (!it.hasNext()) throw new Error(`No encuentro la carpeta «${partes[i]}» del video ${rel} en la carpeta del podcast (¿Drive para escritorio terminó de sincronizar?).`);
+    carpetaActual = it.next();
+  }
+  const archivos = carpetaActual.getFilesByName(partes[partes.length - 1]);
+  if (!archivos.hasNext()) throw new Error(`No encuentro el video ${rel} en la carpeta del podcast (¿Drive para escritorio terminó de sincronizar?).`);
+  return archivos.next();
+}
+/** Archivo de video validado: por id (dentro de la carpeta de Tazón) o por ruta (dentro de la del podcast), y MP4.
+ *  Meta lo descarga por URL pública: si no estaba compartido «con el enlace», se comparte así (solo lectura). */
+function archivoVideo(a) {
+  let archivo;
+  const id = idVideo(a);
+  if (id) {
+    try { archivo = DriveApp.getFileById(id); } catch (e) { throw new Error(`No encuentro el video ${id} en Drive.`); }
+    if (!dentroDeCarpeta(archivo)) throw new Error('Ese video no está en la carpeta de Tazón para Dos (usa video_rel para los del podcast).');
+  } else {
+    archivo = archivoPorRuta(relVideo(a));
+  }
+  const mime = archivo.getMimeType();
+  if (mime !== 'video/mp4') throw new Error(`El video debe ser MP4 (H.264 + AAC); es ${mime}.`);
+  if (archivo.getSharingAccess() !== DriveApp.Access.ANYONE_WITH_LINK) archivo.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return archivo;
 }
 
 function subir(persona, { tipo, nombre, mime, datos, reemplaza }) {
   if (!TIPOS[tipo]) throw new Error('Tipo de imagen desconocido.');
   if (tipo === 'portada' ? !(persona.esGm || persona.esAdmin) : !persona.esAdmin) throw new Error('No tienes permiso para subir esta imagen.');
+  // WebP y PNG se aceptan (la web los usa); para Instagram se hace una copia JPEG al publicar (jpegParaInstagram).
   if (!/^image\/(jpeg|png|webp)$/.test(mime || '')) throw new Error('La imagen debe ser JPG, PNG o WebP.');
   const bytes = Utilities.base64Decode(datos || '');
   if (!bytes.length || bytes.length > MAX_BYTES) throw new Error('La imagen pesa demasiado (máximo 6 MB).');
@@ -226,32 +349,209 @@ function pedir(url, opciones) {
   return j;
 }
 const imagenBlob = (a, cual) => DriveApp.getFileById(a.imagenes[cual].id).getBlob();
-const graph = () => `https://graph.facebook.com/${prop('GRAPH_VERSION', 'v25.0')}`;
+const graph = () => `https://graph.facebook.com/${prop('GRAPH_VERSION', GRAPH_VERSION_DEF)}`;
+const tokenMeta = () => prop('META_PAGE_TOKEN');
 
+/* ---- tope de Reels: cuántos salieron por API en las últimas 24 h (propiedad REELS_<RED>, lista de fechas ISO) */
+function reelsRecientes(red, momento) {
+  let lista = [];
+  try { lista = JSON.parse(prop('REELS_' + red.toUpperCase(), '[]')); } catch (e) { lista = []; }
+  return lista.filter((t) => { const f = aFecha(t); return f && momento.getTime() - f.getTime() < 24 * 3600e3; }).sort();
+}
+/** Antes de un Reel: si ya van 30 en 24 h, error «esperar» (no gasta intentos) hasta que se libere el más viejo. */
+function revisarCupoReels(red) {
+  const momento = ahora(), lista = reelsRecientes(red, momento);
+  if (lista.length < LIMITE_REELS_24H) return;
+  const libre = new Date(aFecha(lista[0]).getTime() + 24 * 3600e3 + 60000);
+  const err = new Error(`${red}: ya van ${lista.length} Reels por API en 24 h (límite ${LIMITE_REELS_24H}). Sale después de ${isoBogota(libre)}.`);
+  err.esperarHasta = libre.toISOString();
+  throw err;
+}
+function anotarReel(red) {
+  const momento = ahora(), lista = reelsRecientes(red, momento);
+  lista.push(momento.toISOString());
+  PropertiesService.getScriptProperties().setProperty('REELS_' + red.toUpperCase(), JSON.stringify(lista));
+}
+
+/* ---- Telegram */
 function telegram(a, chat) {
+  if (tieneVideo(a)) {
+    const video = archivoVideo(a);
+    if (video.getSize() > MAX_VIDEO_BYTES) throw new Error('Telegram: el bot solo sube videos de hasta 50 MB.');
+    const rv = pedir(`https://api.telegram.org/bot${prop('TELEGRAM_BOT_TOKEN')}/sendVideo`, {
+      method: 'post', payload: { chat_id: chat, caption: (a.texto || '').slice(0, 1024), supports_streaming: 'true', video: video.getBlob() },
+    });
+    return String(rv.result.message_id);
+  }
+  // Telegram sigue con el post 4:5 (en el chat se ve más grande que la pieza 1.91:1)
   const r = pedir(`https://api.telegram.org/bot${prop('TELEGRAM_BOT_TOKEN')}/sendPhoto`, {
     method: 'post', payload: { chat_id: chat, caption: (a.texto || '').slice(0, 1024), photo: imagenBlob(a, 'post') },
   });
   return String(r.result.message_id);
 }
+
+/* ---- Facebook (Página) */
+/** Ruta de Facebook del anuncio: "api" (por defecto) o "navegador" (la publica el bot del PC). */
+function rutaFacebook(a) {
+  const r = String((a && a.rutas && a.rutas.facebook) || 'api');
+  return RUTAS_FACEBOOK.indexOf(r) >= 0 ? r : 'api';
+}
+/** Enlace del anuncio («enlace» o el de reserva), si hay. */
+const enlaceDe = (a) => String((a && (a.enlace || a.reserva)) || '').trim();
+
 function facebook(a) {
+  if (tieneVideo(a)) return facebookReel(a);
+  // Con enlace y pieza 1.91:1 («imagenes.enlace»): foto 1.91:1 por /photos con el enlace dentro del mensaje.
+  // No se usa /feed con «link»: Facebook arma la vista previa con el og:image de la página enlazada (el parámetro
+  // «picture» ya no se acepta para dominios ajenos), así que nuestra pieza no saldría. En /photos el enlace del
+  // texto queda clicable y la imagen es la nuestra.
+  const enlace = enlaceDe(a);
+  const conEnlace = !!(enlace && a.imagenes && a.imagenes.enlace && a.imagenes.enlace.id);
+  let mensaje = a.texto || '';
+  if (enlace && mensaje.indexOf(enlace) < 0) mensaje = (mensaje ? mensaje + '\n\n' : '') + enlace;
   const r = pedir(`${graph()}/${prop('FB_PAGE_ID')}/photos`, {
-    method: 'post', payload: { message: a.texto || '', access_token: prop('META_PAGE_TOKEN'), source: imagenBlob(a, 'post') },
+    method: 'post', payload: { message: mensaje, access_token: tokenMeta(), source: imagenBlob(a, conEnlace ? 'enlace' : 'post') },
   });
   return r.post_id || r.id;
 }
-function instagram(a, historia) {
-  // Instagram descarga la imagen desde una URL pública: la de Drive (archivo compartido con el enlace). Debe ser JPG.
-  const datos = { image_url: a.imagenes[historia ? 'historia' : 'post'].url, access_token: prop('META_PAGE_TOKEN') };
-  if (historia) datos.media_type = 'STORIES'; else datos.caption = (a.texto || '').slice(0, 2200);
-  const contenedor = pedir(`${graph()}/${prop('IG_USER_ID')}/media`, { method: 'post', payload: datos }).id;
-  for (let i = 0; i < 24; i++) {
-    const e = pedir(`${graph()}/${contenedor}?fields=status_code&access_token=${encodeURIComponent(prop('META_PAGE_TOKEN'))}`);
-    if (e.status_code === 'FINISHED') break;
-    if (e.status_code === 'ERROR' || e.status_code === 'EXPIRED') throw new Error(`Instagram no pudo procesar la imagen (${e.status_code})`);
-    Utilities.sleep(5000);
+
+/** Reel de Página, flujo oficial: start → subir (file_url al rupload) → finish con video_state=PUBLISHED. */
+function facebookReel(a) {
+  const video = archivoVideo(a);
+  revisarCupoReels('facebook');
+  const pagina = prop('FB_PAGE_ID'), token = tokenMeta();
+  const inicio = pedir(`${graph()}/${pagina}/video_reels`, { method: 'post', payload: { upload_phase: 'start', access_token: token } });
+  const videoId = inicio.video_id;
+  const subida = inicio.upload_url || `https://rupload.facebook.com/video-upload/${prop('GRAPH_VERSION', GRAPH_VERSION_DEF)}/${videoId}`;
+  try {
+    // Meta descarga el MP4 desde la URL pública de Drive (ver el riesgo en urlDescarga / LEEME.md)
+    pedir(subida, { method: 'post', headers: { Authorization: `OAuth ${token}`, file_url: urlDescarga(video.getId()) } });
+  } catch (err) {
+    if (esPermanente(err.message)) throw err;
+    // respaldo: subir los bytes (hasta 50 MB por el tope de UrlFetchApp)
+    if (video.getSize() > MAX_VIDEO_BYTES) throw new Error(`Facebook no pudo descargar el video desde Drive y pesa más de 50 MB para subirlo directo: ${err.message}`);
+    pedir(subida, { method: 'post', contentType: 'application/octet-stream', payload: video.getBlob().getBytes(),
+      headers: { Authorization: `OAuth ${token}`, offset: '0', file_size: String(video.getSize()) } });
   }
-  return pedir(`${graph()}/${prop('IG_USER_ID')}/media_publish`, { method: 'post', payload: { creation_id: contenedor, access_token: prop('META_PAGE_TOKEN') } }).id;
+  pedir(`${graph()}/${pagina}/video_reels`, { method: 'post', payload: {
+    upload_phase: 'finish', video_id: videoId, video_state: 'PUBLISHED', description: (a.texto || '').slice(0, 2200), access_token: token,
+  } });
+  anotarReel('facebook'); // el finish ya lo pidió publicado: cuenta para el tope aunque Meta siga procesando
+  // Estado: GET /{video-id}?fields=status → status.video_status (error / upload_failed / expired = fallo) y
+  // status.publishing_phase.publish_status («published» = salió). «ready» NO significa publicado.
+  for (let i = 0; i < FB_REEL_SONDEOS; i++) {
+    const e = pedir(`${graph()}/${videoId}?fields=status&access_token=${encodeURIComponent(token)}`);
+    const st = e.status || {};
+    const vs = String(st.video_status || '').toLowerCase();
+    if (['error', 'upload_failed', 'expired'].indexOf(vs) >= 0) {
+      throw new Error(`Facebook no pudo procesar el Reel (${vs}): ${JSON.stringify(st).slice(0, 200)}`);
+    }
+    if (String((st.publishing_phase && st.publishing_phase.publish_status) || '').toLowerCase() === 'published') return videoId;
+    if (i < FB_REEL_SONDEOS - 1) Utilities.sleep(10000);
+  }
+  // Meta aceptó el finish pero aún no lo muestra publicado: se da por hecho (reintentar podría duplicarlo).
+  return { id: videoId, procesando: true, aviso: 'Meta sigue procesando el Reel: revisa la Página en unos minutos.' };
+}
+
+/* ---- Instagram */
+/** Hace legibles los errores de Instagram al crear el contenedor (sobre todo «no pude descargar el archivo»). */
+function errorInstagram(err, url, cual) {
+  const m = String(err.message || err);
+  if (/2207052|2207003|9004|could not be fetched|media.*uri|download|Only photo or video/i.test(m)) {
+    const e = new Error(`Instagram no pudo descargar ${cual} desde Drive (${url}). Revisa que el archivo siga compartido «con el enlace». Detalle: ${m}`);
+    e.descarga = true;
+    return e;
+  }
+  if (/2207026|2207004|aspect ratio/i.test(m)) return new Error(`Instagram rechazó el formato de ${cual} (proporción, duración, tamaño o códec). Detalle: ${m}`);
+  return err;
+}
+/** Cupo de Instagram: GET /{ig}/content_publishing_limit (100 publicaciones por API en 24 h móviles; un carrusel = 1).
+ *  Si está lleno, error «esperar» (no gasta intentos). Si la consulta falla, no bloquea: Meta igual lo rechazaría. */
+function revisarCupoInstagram() {
+  let uso, total;
+  try {
+    const r = pedir(`${graph()}/${prop('IG_USER_ID')}/content_publishing_limit?fields=quota_usage,config&access_token=${encodeURIComponent(tokenMeta())}`);
+    const d = (r.data || [])[0] || {};
+    uso = Number(d.quota_usage || 0); total = Number((d.config && d.config.quota_total) || 100);
+  } catch (e) { console.error('content_publishing_limit', e); return; }
+  if (uso < total) return;
+  const libre = new Date(ahora().getTime() + ESPERA_CUPO_IG_MIN * 60000);
+  const err = new Error(`instagram: ya van ${uso} de ${total} publicaciones por API en 24 h. Se vuelve a mirar después de ${isoBogota(libre)}.`);
+  err.esperarHasta = libre.toISOString();
+  throw err;
+}
+/** Crea el contenedor con la URL principal y, si Instagram no la puede descargar, con la de respaldo. */
+function contenedorInstagram(datos, campo, urls, cual) {
+  let ultimo;
+  for (let i = 0; i < urls.length; i++) {
+    try {
+      return pedir(`${graph()}/${prop('IG_USER_ID')}/media`, { method: 'post', payload: Object.assign({}, datos, { [campo]: urls[i] }) }).id;
+    } catch (err) {
+      ultimo = errorInstagram(err, urls[i], cual);
+      if (!ultimo.descarga) throw ultimo; // el respaldo solo se prueba si fue un problema de descarga
+    }
+  }
+  throw ultimo;
+}
+/** Respaldo para video: contenedor con upload_type=resumable y subida por rupload (ig-api-upload): primero con
+ *  la cabecera file_url y, si Meta tampoco la descarga, con los bytes (hasta 50 MB). */
+function contenedorInstagramResumable(datos, video) {
+  const token = tokenMeta();
+  const c = pedir(`${graph()}/${prop('IG_USER_ID')}/media`, { method: 'post', payload: Object.assign({}, datos, { upload_type: 'resumable' }) });
+  const subida = c.uri || `https://rupload.facebook.com/ig-api-upload/${prop('GRAPH_VERSION', GRAPH_VERSION_DEF)}/${c.id}`;
+  try {
+    pedir(subida, { method: 'post', headers: { Authorization: `OAuth ${token}`, file_url: urlDescarga(video.getId()) } });
+  } catch (err) {
+    if (esPermanente(err.message)) throw err;
+    if (video.getSize() > MAX_VIDEO_BYTES) throw new Error(`Instagram no pudo descargar el video desde Drive y pesa más de 50 MB para subirlo directo: ${err.message}`);
+    pedir(subida, { method: 'post', contentType: 'application/octet-stream', payload: video.getBlob().getBytes(),
+      headers: { Authorization: `OAuth ${token}`, offset: '0', file_size: String(video.getSize()) } });
+  }
+  return c.id;
+}
+/** Espera el contenedor: status_code EXPIRED | ERROR | FINISHED | IN_PROGRESS | PUBLISHED. Mira enseguida y luego
+ *  cada minuto, máximo 5 minutos (y nunca más allá del tiempo que le queda a la ejecución de Apps Script). */
+function esperarContenedor(contenedor, esVideo) {
+  const esperas = Math.floor(IG_ESPERA_MAX_MS / IG_SONDEO_MS); // 5 esperas de 1 min
+  for (let i = 0; ; i++) {
+    const e = pedir(`${graph()}/${contenedor}?fields=status_code,status&access_token=${encodeURIComponent(tokenMeta())}`);
+    if (e.status_code === 'FINISHED' || e.status_code === 'PUBLISHED') return e.status_code;
+    if (e.status_code === 'ERROR' || e.status_code === 'EXPIRED') {
+      throw new Error(`Instagram no pudo procesar ${esVideo ? 'el video' : 'la imagen'} (${e.status_code}${e.status ? ': ' + e.status : ''})`);
+    }
+    if (i >= esperas || Date.now() + IG_SONDEO_MS > plazoEjecucion) {
+      throw new Error(`Instagram sigue procesando ${esVideo ? 'el video' : 'la imagen'} (${e.status_code || 'sin estado'}); se reintenta más tarde.`);
+    }
+    Utilities.sleep(IG_SONDEO_MS);
+  }
+}
+function publicarContenedor(contenedor, estado) {
+  if (estado === 'PUBLISHED') return contenedor; // ya estaba publicado
+  return pedir(`${graph()}/${prop('IG_USER_ID')}/media_publish`, { method: 'post', payload: { creation_id: contenedor, access_token: tokenMeta() } }).id;
+}
+function instagram(a, historia) {
+  const token = tokenMeta();
+  revisarCupoInstagram();
+  if (tieneVideo(a) && !historia) {
+    // Reel: Instagram descarga el MP4 desde una URL pública y lo procesa (puede tardar minutos)
+    const video = archivoVideo(a);
+    const datos = { media_type: 'REELS', caption: (a.texto || '').slice(0, 2200), share_to_feed: 'true', access_token: token };
+    let cont;
+    try {
+      cont = contenedorInstagram(datos, 'video_url', [urlDescarga(video.getId())], 'el video');
+    } catch (err) {
+      if (!err.descarga) throw err;
+      cont = contenedorInstagramResumable(datos, video); // Drive no le sirvió el archivo a Meta: subida reanudable
+    }
+    return publicarContenedor(cont, esperarContenedor(cont, true));
+  }
+  // Imagen: Instagram la descarga desde una URL pública de Drive y SOLO acepta JPEG (PNG/WebP se convierten antes).
+  // La historia (media_type=STORIES) también acepta video_url, pero aquí la historia es siempre la pieza 9:16.
+  const id = jpegParaInstagram(a.imagenes[historia ? 'historia' : 'post']);
+  const datos = { access_token: token };
+  if (historia) datos.media_type = 'STORIES'; else datos.caption = (a.texto || '').slice(0, 2200);
+  const contenedor = contenedorInstagram(datos, 'image_url', [urlPublica(id), urlDescarga(id)], historia ? 'la historia' : 'la imagen');
+  return publicarContenedor(contenedor, esperarContenedor(contenedor, false));
 }
 
 /* ------------------------------------------------------------------ programación (funciones puras: ver pruebas/) */
@@ -283,40 +583,68 @@ function vencido(a, momento) {
   return true; // anuncios de antes (sin publicar_en): salen en cuanto se aprueban
 }
 
-/** Qué hacer con un anuncio: redes a intentar (de las configuradas) y redes pedidas que no están configuradas. */
+/** Qué hacer con un anuncio: redes a intentar (de las configuradas), redes pedidas que no están configuradas
+ *  y redes delegadas al navegador del PC (hoy solo facebook con rutas.facebook = "navegador"). */
 function planificar(a, disponibles, momento) {
-  if (a.estado !== 'aprobada') return { publicar: false, motivo: 'estado ' + (a.estado || '?'), redes: [], faltantes: [] };
+  if (a.estado !== 'aprobada') return { publicar: false, motivo: 'estado ' + (a.estado || '?'), redes: [], faltantes: [], delegadas: [] };
   if (!vencido(a, momento)) {
     const pasado = a.fecha && String(a.fecha) < fechaBogota(momento);
-    return { publicar: false, motivo: pasado ? 'el evento ya pasó' : 'programado para ' + a.publicar_en, redes: [], faltantes: [] };
+    return { publicar: false, motivo: pasado ? 'el evento ya pasó' : 'programado para ' + a.publicar_en, redes: [], faltantes: [], delegadas: [] };
   }
   const pedidas = Array.isArray(a.redes) && a.redes.length ? a.redes.map(String) : null;
   const tieneHistoria = !!(a.imagenes && a.imagenes.historia && a.imagenes.historia.url);
+  const navegador = rutaFacebook(a) === 'navegador';
+  const delegadas = navegador && (!pedidas || pedidas.indexOf('facebook') >= 0) ? ['facebook'] : [];
   const redes = disponibles.filter(([red]) => (!pedidas || pedidas.indexOf(baseRed(red)) >= 0)
-    && (red !== 'instagram_historia' || tieneHistoria));
-  const faltantes = pedidas ? pedidas.filter((b) => !disponibles.some(([r]) => baseRed(r) === b)) : [];
-  return { publicar: true, motivo: '', redes, faltantes };
+    && (red !== 'instagram_historia' || tieneHistoria) && !(navegador && red === 'facebook'));
+  const faltantes = pedidas ? pedidas.filter((b) => delegadas.indexOf(b) < 0 && !disponibles.some(([r]) => baseRed(r) === b)) : [];
+  return { publicar: true, motivo: '', redes, faltantes, delegadas };
 }
+
+/** Último resultado de una red. Si el anuncio volvió a la ruta "api" y Facebook seguía delegado sin tomar, empieza de cero. */
+function previoDe(a, red) {
+  const p = (a.publicado || {})[red] || {};
+  if (red === 'facebook' && p.delegado && !p.ok && !p.en_curso && rutaFacebook(a) === 'api') {
+    return { intentos: 0, ruta_anterior: 'navegador', ultimo_error: p.error || p.ultimo_error || '' };
+  }
+  return p;
+}
+/** ¿Hay que marcar esta red como delegada al navegador? (no si ya salió, ya está delegada o hay algo en curso/dudoso) */
+const faltaDelegar = (previo) => !(previo && (previo.ok || previo.delegado || previo.en_curso || previo.desconocido));
 
 const minutosEntre = (desdeIso, hasta) => { const t = aFecha(desdeIso); return t ? (hasta.getTime() - t.getTime()) / 60000 : Infinity; };
 
-/** Qué hacer con UNA red según su último resultado: listo | agotado | en_curso | desconocido | esperar | publicar. */
+/** Qué hacer con UNA red según su último resultado: listo | agotado | delegado | en_curso | desconocido | esperar | publicar. */
 function decidir(previo, momento) {
   previo = previo || {};
   if (previo.ok) return 'listo';
   if (previo.agotado || (previo.intentos || 0) >= MAX_INTENTOS) return 'agotado';
+  if (previo.delegado) return 'delegado'; // la publica el navegador del PC: aquí nunca
   if (previo.en_curso) return minutosEntre(previo.en_curso, momento) < EN_CURSO_MAX_MIN ? 'en_curso' : 'desconocido';
   if (previo.proximo_intento) { const t = aFecha(previo.proximo_intento); if (t && t.getTime() > momento.getTime()) return 'esperar'; }
   return 'publicar';
 }
 
+/** Facebook delegado al navegador: listo | agotado | tomado (el PC lo está publicando) | cortado (el PC lo tomó y no
+ *  respondió: puede haber salido) | esperar | pendiente. */
+function estadoNavegador(r, momento) {
+  r = r || {};
+  if (!r.delegado) return 'no_delegado';
+  if (r.ok) return 'listo';
+  if (r.agotado || (r.intentos || 0) >= MAX_INTENTOS) return 'agotado';
+  if (r.en_curso) return minutosEntre(r.en_curso, momento) < NAVEGADOR_MAX_MIN ? 'tomado' : 'cortado';
+  if (r.proximo_intento) { const t = aFecha(r.proximo_intento); if (t && t.getTime() > momento.getTime()) return 'esperar'; }
+  return 'pendiente';
+}
 /** Errores que no se arreglan reintentando: token vencido o sin permisos, bot sin acceso al chat. */
 function esPermanente(mensaje) {
   return /\(código (190|10|102|2\d\d)\)|OAuthException|Error validating access token|HTTP 401|HTTP 403|chat not found|bot was kicked|not enough rights/i
     .test(String(mensaje || ''));
 }
+/** «id» puede ser texto o { id, ...extra } (por ejemplo { id, procesando: true } en un Reel que Meta sigue procesando). */
 function resultadoOk(previo, id, momento) {
-  return { ok: true, id: String(id || ''), fecha: momento.toISOString(), intentos: ((previo || {}).intentos || 0) + 1 };
+  const extra = id && typeof id === 'object' ? id : {};
+  return Object.assign({}, extra, { ok: true, id: String((extra.id !== undefined ? extra.id : id) || ''), fecha: momento.toISOString(), intentos: ((previo || {}).intentos || 0) + 1 });
 }
 function resultadoError(previo, err, momento) {
   const error = String((err && err.message) || err).slice(0, 300);
@@ -333,9 +661,10 @@ function resultadoError(previo, err, momento) {
 /** Resumen de una red pedida (facebook / instagram / telegram) a partir de «publicado». */
 function resumenRed(a, base) {
   const entradas = Object.keys(a.publicado || {}).filter((k) => k.charAt(0) !== '_' && baseRed(k) === base).map((k) => [k, a.publicado[k] || {}]);
+  const ruta = base === 'facebook' ? rutaFacebook(a) : 'api';
   if (!entradas.length) {
-    if (a.estado === 'cancelada') return { estado: 'cancelado' };
-    return { estado: vencido(a, ahora()) ? 'pendiente' : 'programado' };
+    if (a.estado === 'cancelada') return { estado: 'cancelado', ruta };
+    return { estado: vencido(a, ahora()) ? 'pendiente' : 'programado', ruta };
   }
   const errores = entradas.filter(([, r]) => !r.ok && r.error).map(([k, r]) => `${k}: ${r.error}`);
   const ids = entradas.filter(([, r]) => r.ok).map(([k, r]) => `${k}=${r.id}`);
@@ -343,11 +672,14 @@ function resumenRed(a, base) {
   if (entradas.every(([, r]) => r.ok)) estado = 'publicado';
   else if (entradas.every(([, r]) => r.ok || decidir(r, ahora()) === 'agotado' || r.desconocido)) estado = ids.length ? 'parcial' : 'fallido';
   else if (a.estado === 'cancelada') estado = ids.length ? 'parcial' : 'cancelado';
+  else if (entradas.some(([, r]) => r.delegado && !r.ok)) estado = 'navegador'; // esperando al bot del PC
   else estado = 'pendiente';
   return {
-    estado, ids, error: errores.join(' | ').slice(0, 600),
+    estado, ids, ruta, error: errores.join(' | ').slice(0, 600),
     intentos: Math.max.apply(null, entradas.map(([, r]) => r.intentos || 0)),
     sin_config: entradas.some(([, r]) => r.sin_config), desconocido: entradas.some(([, r]) => r.desconocido),
+    delegado: entradas.some(([, r]) => r.delegado) ? 'navegador' : '',
+    url: entradas.map(([, r]) => r.url || '').filter(String)[0] || '',
     proximo_intento: entradas.map(([, r]) => r.proximo_intento || '').filter(String).sort()[0] || '',
   };
 }
@@ -372,8 +704,16 @@ function publicarAnuncio(anuncioId, opciones) {
       r.ultimo_error = r.error;
       publicado[base] = r; guardarResultado(anuncioId, base, r);
     });
+    // ruta "navegador": aquí no se publica; queda a disposición del bot del PC (cola_navegador_*)
+    plan.delegadas.forEach((base) => {
+      const previo = publicado[base];
+      if (!faltaDelegar(previo)) return;
+      const r = { ok: false, delegado: 'navegador', en_curso: false, intentos: 0, agotado: false, fecha_delegado: momento.toISOString() };
+      if (previo && (previo.error || previo.ultimo_error)) r.ultimo_error = previo.error || previo.ultimo_error;
+      publicado[base] = r; guardarResultado(anuncioId, base, r);
+    });
     plan.redes.forEach(([red, fn]) => {
-      const previo = publicado[red] || {};
+      const previo = previoDe(Object.assign({}, a, { publicado }), red);
       const que = decidir(previo, ahora());
       if (que === 'desconocido') {
         const r = Object.assign({}, previo, { en_curso: '', agotado: true, desconocido: true,
@@ -389,41 +729,51 @@ function publicarAnuncio(anuncioId, opciones) {
       try {
         resultado = resultadoOk(previo, fn(a), ahora());
       } catch (err) {
-        resultado = resultadoError(previo, err, ahora());
+        if (err && err.esperarHasta) {
+          // tope de Reels en 24 h: espera sin gastar intentos
+          resultado = Object.assign({}, previo, { ok: false, en_curso: '', error: String(err.message), ultimo_error: String(err.message), proximo_intento: err.esperarHasta, tope_reels: true });
+        } else {
+          resultado = resultadoError(previo, err, ahora());
+        }
       }
       publicado[red] = resultado;
       guardarResultado(anuncioId, red, resultado);
     });
-    if (!plan.redes.length && !plan.faltantes.length) publicado._aviso = 'No hay redes configuradas todavía (Propiedades del script).';
+    if (!plan.redes.length && !plan.faltantes.length && !plan.delegadas.length) publicado._aviso = 'No hay redes configuradas todavía (Propiedades del script).';
     return publicado;
   } finally {
     lock.releaseLock();
   }
 }
 
-/** Disparador cada 5 minutos: publica lo aprobado que ya venció y reintenta los errores (hasta 3 veces por red). */
-function revisar() {
-  const inicio = Date.now();
+/** Anuncios con ese estado (Firestore runQuery): [{ id, a }]. */
+function consultarAnuncios(estado) {
   const r = UrlFetchApp.fetch(`${FIRESTORE}:runQuery`, {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
     headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}`, 'x-goog-user-project': PROYECTO },
     payload: JSON.stringify({ structuredQuery: {
       from: [{ collectionId: 'anuncios' }],
-      where: { fieldFilter: { field: { fieldPath: 'estado' }, op: 'EQUAL', value: { stringValue: 'aprobada' } } },
+      where: { fieldFilter: { field: { fieldPath: 'estado' }, op: 'EQUAL', value: { stringValue: estado } } },
     } }),
   });
   if (r.getResponseCode() >= 300) throw new Error(r.getContentText().slice(0, 300));
+  return JSON.parse(r.getContentText()).filter((x) => x.document).map((x) => ({ id: x.document.name.split('/').pop(), a: deFs(x.document) }));
+}
+
+/** Disparador cada 5 minutos: publica lo aprobado que ya venció y reintenta los errores (hasta 3 veces por red). */
+function revisar() {
+  const inicio = Date.now();
   const momento = ahora(); // fechas y horas se filtran aquí para no necesitar un índice compuesto
   const hechos = [];
-  JSON.parse(r.getContentText()).filter((x) => x.document).forEach((x) => {
-    const a = deFs(x.document);
+  consultarAnuncios('aprobada').forEach(({ id, a }) => {
     if (!vencido(a, momento)) return;
-    const pendiente = planificar(a, destinos(), momento).redes.some(([red]) => ['publicar', 'desconocido'].indexOf(decidir((a.publicado || {})[red], momento)) >= 0)
+    const plan = planificar(a, destinos(), momento);
+    const pendiente = plan.redes.some(([red]) => ['publicar', 'desconocido'].indexOf(decidir(previoDe(a, red), momento)) >= 0)
+      || plan.delegadas.some((b) => faltaDelegar((a.publicado || {})[b]))
       || (Array.isArray(a.redes) && a.redes.some((b) => !Object.keys(a.publicado || {}).some((k) => baseRed(k) === b)));
     if (!pendiente) return;
     const restante = TIEMPO_MAX_MS - (Date.now() - inicio);
     if (restante <= 0) return;
-    const id = x.document.name.split('/').pop();
     try { publicarAnuncio(id, { limiteMs: restante }); hechos.push(id); } catch (e) { console.error(id, e); }
   });
   return hechos;
@@ -431,6 +781,7 @@ function revisar() {
 
 /* ------------------------------------------------------------------ cola del PC (acciones cola_*) */
 const ID_COLA = /^[\w-]{1,80}$/;
+const ID_ANUNCIO = /^[\w-]{1,120}$/;
 function idAnuncioCola(cuerpo, persona) {
   // el PC solo toca anuncios «pc-<id>»; una cuenta admin puede pasar «anuncioId» de cualquier anuncio
   if (!persona.esPc && cuerpo.anuncioId) return String(cuerpo.anuncioId);
@@ -441,6 +792,11 @@ function normalizarRedes(redes) {
   const lista = (Array.isArray(redes) ? redes : []).map(String).filter((r) => REDES_COLA.indexOf(r) >= 0);
   if (!lista.length) throw new Error('Elige al menos una red: facebook, instagram o telegram.');
   return lista.filter((r, i) => lista.indexOf(r) === i);
+}
+function normalizarRutas(rutas) {
+  const fb = String((rutas && rutas.facebook) || 'api');
+  if (RUTAS_FACEBOOK.indexOf(fb) < 0) throw new Error('rutas.facebook debe ser "api" o "navegador".');
+  return { facebook: fb };
 }
 
 function atenderCola(cuerpo) {
@@ -457,6 +813,7 @@ function atenderCola(cuerpo) {
     });
     return { ok: true, hora: isoBogota(ahora()), anuncios: out };
   }
+  if (accion.indexOf('cola_navegador_') === 0) return atenderNavegador(cuerpo, persona);
   const anuncioId = idAnuncioCola(cuerpo, persona);
   if (accion === 'cola_encolar') return Object.assign({ ok: true }, encolar(anuncioId, cuerpo, persona));
   const a = leerDoc(`anuncios/${anuncioId}`);
@@ -470,7 +827,7 @@ function atenderCola(cuerpo) {
     Object.keys(a.publicado || {}).forEach((k) => {
       const r = a.publicado[k] || {};
       if (k.charAt(0) === '_' || r.ok || (base && baseRed(k) !== base)) return;
-      // vuelve a 0 intentos; el último error queda guardado para verlo
+      // vuelve a 0 intentos; el último error queda guardado para verlo (si la ruta es "navegador" se vuelve a delegar)
       const nuevo = { ok: false, intentos: 0, agotado: false, ultimo_error: r.error || r.ultimo_error || '', reintento: ahora().toISOString() };
       guardarResultado(anuncioId, k, nuevo);
       a.publicado[k] = nuevo;
@@ -488,7 +845,70 @@ function atenderCola(cuerpo) {
   throw new Error('Acción de cola desconocida.');
 }
 
-/** Crea o actualiza el anuncio «pc-<id>»: imagen a Drive (solo si cambió), texto, redes y hora. Nunca borra «publicado». */
+/* ---- Facebook por navegador (bot de Business Suite del PC). La clave del PC solo toca «publicado.facebook» de
+ *      anuncios delegados (rutas.facebook = "navegador"), de cualquier origen (publicador o cola).
+ *   cola_navegador_pendientes → { pendientes: [{ anuncioId, titulo, texto, enlace, imagen, imagen_enlace, video, ... }] }
+ *   cola_navegador_tomar { anuncioId, forzar? } → marca en_curso (otro PC no lo toma). «cortado» exige forzar:true.
+ *   cola_navegador_resultado { anuncioId, ok, url?, id?, error? } → guarda el resultado (error: reintento como la API). */
+function itemNavegador(id, a, estado) {
+  const r = (a.publicado || {}).facebook || {};
+  const img = (k) => (a.imagenes && a.imagenes[k] && a.imagenes[k].url) || '';
+  let vid = idVideo(a), errorVideo = '';
+  if (!vid && relVideo(a)) { try { vid = archivoVideo(a).getId(); } catch (e) { errorVideo = String(e.message || e); } }
+  return {
+    anuncioId: id, estado, titulo: a.titulo || '', texto: a.texto || '', enlace: enlaceDe(a),
+    imagen: img('post'), imagen_enlace: img('enlace'), historia: img('historia'),
+    video: vid ? urlDescarga(vid) : '', video_id: vid, video_rel: relVideo(a), error_video: errorVideo, publicar_en: a.publicar_en || '', fecha: a.fecha || '',
+    intentos: r.intentos || 0, ultimo_error: r.error || r.ultimo_error || '', proximo_intento: r.proximo_intento || '',
+  };
+}
+function atenderNavegador(cuerpo, persona) {
+  const accion = cuerpo.accion, momento = ahora();
+  if (accion === 'cola_navegador_pendientes') {
+    const pendientes = [];
+    consultarAnuncios('aprobada').forEach(({ id, a }) => {
+      if (rutaFacebook(a) !== 'navegador' || !vencido(a, momento)) return;
+      const est = estadoNavegador((a.publicado || {}).facebook, momento);
+      if (est === 'pendiente' || est === 'cortado' || (cuerpo.todos && est !== 'no_delegado')) pendientes.push(itemNavegador(id, a, est));
+    });
+    return { ok: true, hora: isoBogota(momento), pendientes };
+  }
+  const anuncioId = String(cuerpo.anuncioId || '');
+  if (!ID_ANUNCIO.test(anuncioId)) throw new Error('Id de anuncio no válido.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const a = leerDoc(`anuncios/${anuncioId}`);
+    const previo = a && (a.publicado || {}).facebook;
+    if (!a || !previo || !previo.delegado || rutaFacebook(a) !== 'navegador') throw new Error('Ese anuncio no tiene Facebook delegado al navegador.');
+    const est = estadoNavegador(previo, momento);
+    if (accion === 'cola_navegador_tomar') {
+      if (a.estado !== 'aprobada') throw new Error('El anuncio ya no está aprobado (¿cancelado?).');
+      if (est === 'cortado' && !cuerpo.forzar) throw new Error('El PC lo tomó y no respondió: revisa Facebook y usa forzar:true solo si no salió.');
+      if (est !== 'pendiente' && est !== 'cortado') throw new Error(`No se puede tomar: está «${est}».`);
+      const r = Object.assign({}, previo, { en_curso: momento.toISOString(), tomado_por: persona.nombre });
+      guardarResultado(anuncioId, 'facebook', r);
+      return { ok: true, item: itemNavegador(anuncioId, a, 'tomado') };
+    }
+    if (accion === 'cola_navegador_resultado') {
+      if (est === 'listo') throw new Error('Ya estaba publicado.');
+      let r;
+      if (cuerpo.ok) {
+        r = Object.assign(resultadoOk(previo, cuerpo.id || cuerpo.url || '', momento), { delegado: 'navegador', en_curso: false, url: String(cuerpo.url || '').slice(0, 500) });
+      } else {
+        r = Object.assign(resultadoError(previo, cuerpo.error || 'El navegador no pudo publicar (sin detalle).', momento), { delegado: 'navegador', en_curso: false });
+      }
+      guardarResultado(anuncioId, 'facebook', r);
+      return { ok: true, facebook: r };
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  throw new Error('Acción de cola desconocida.');
+}
+
+/** Crea o actualiza el anuncio «pc-<id>»: imagen a Drive (solo si cambió), texto, redes, ruta de Facebook, video y hora.
+ *  Nunca borra «publicado». */
 function encolar(anuncioId, cuerpo, persona) {
   const redes = normalizarRedes(cuerpo.redes);
   const t = aFecha(cuerpo.publicar_en);
@@ -500,9 +920,21 @@ function encolar(anuncioId, cuerpo, persona) {
     titulo: String(cuerpo.titulo || '').slice(0, 200), texto: String(cuerpo.texto || '').slice(0, 6000),
     redes, publicar_en: isoBogota(t), actualizada: ahora().toISOString(), aprobada: (previo && previo.aprobada) || ahora().toISOString(),
   };
+  if (cuerpo.rutas !== undefined) campos.rutas = normalizarRutas(cuerpo.rutas);
+  if (cuerpo.enlace !== undefined) campos.enlace = String(cuerpo.enlace || '').slice(0, 500);
+  if (cuerpo.video !== undefined) {
+    campos.video = String(cuerpo.video || '');
+    if (campos.video) archivoVideo({ video: campos.video }); // valida: en la carpeta y MP4
+  }
+  if (cuerpo.video_rel !== undefined) {
+    // ruta dentro de la carpeta del podcast (drive_video.json → drive_rel del Estudio TikTok)
+    campos.video_rel = String(cuerpo.video_rel || '').slice(0, 500);
+    if (campos.video_rel) archivoVideo({ video_rel: campos.video_rel }); // valida: existe y es MP4
+  }
   if (!previo) { campos.creada = ahora().toISOString(); campos.publicado = {}; }
   const hash = String(img.hash || '');
   if (!previo || !previo.imagenes || !previo.imagenes.post || !hash || previo.imagen_hash !== hash) {
+    // PNG se acepta; para Instagram se hace una copia JPEG al publicar (jpegParaInstagram)
     if (!/^image\/(jpeg|png)$/.test(img.mime || '')) throw new Error('Falta la imagen (JPG o PNG).');
     const bytes = Utilities.base64Decode(img.datos || '');
     if (!bytes.length || bytes.length > MAX_BYTES) throw new Error('La imagen pesa demasiado (máximo 6 MB).');
@@ -521,7 +953,7 @@ function estadoCola(a) {
   const redes = Array.isArray(a.redes) && a.redes.length ? a.redes : REDES_COLA;
   const porRed = {};
   redes.forEach((b) => { porRed[b] = resumenRed(a, b); });
-  return { existe: true, estado: a.estado, publicar_en: a.publicar_en || '', redes: porRed, aviso: (a.publicado || {})._aviso || '' };
+  return { existe: true, estado: a.estado, publicar_en: a.publicar_en || '', rutas: { facebook: rutaFacebook(a) }, video: tieneVideo(a), redes: porRed, aviso: (a.publicado || {})._aviso || '' };
 }
 
 function redesConfiguradas() {
@@ -578,5 +1010,8 @@ function diagnostico() {
   console.log('Redes configuradas: ' + JSON.stringify(redesConfiguradas()));
   console.log('CLAVE_COLA: ' + (prop('CLAVE_COLA').length >= 20 ? 'configurada' : 'FALTA (ejecuta crearClaveCola)'));
   console.log('Disparador revisar: ' + (ScriptApp.getProjectTriggers().some((t) => t.getHandlerFunction() === 'revisar') ? 'activo' : 'FALTA (ejecuta instalar)'));
+  console.log('Graph API: ' + prop('GRAPH_VERSION', GRAPH_VERSION_DEF) + ' (la más reciente es v27.0) · Reels de Facebook en 24 h: '
+    + reelsRecientes('facebook', ahora()).length + '/' + LIMITE_REELS_24H);
+  console.log('Carpeta del podcast (video_rel): ' + (prop('CARPETA_PODCAST_ID') || 'sin CARPETA_PODCAST_ID: se busca por nombre al usarla'));
   if (prop('META_PAGE_TOKEN')) console.log('Meta: ' + JSON.stringify(probarMeta()));
 }
